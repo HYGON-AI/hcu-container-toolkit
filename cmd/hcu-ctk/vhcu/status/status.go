@@ -82,7 +82,8 @@ func performAction(c *cli.Context, logger logger.Interface) error {
 		return fmt.Errorf("Failed to list vhcu states, Error: %v", err)
 	}
 
-	// Toolkit-managed vdev count per card.
+	// Toolkit-managed vdev count per card. Unresolved creating/pending records
+	// have no assigned vdev and are reported through inventory instead.
 	owned := make(map[int]int)
 	for _, st := range states {
 		if st.VdevIndex >= 0 {
@@ -115,7 +116,13 @@ func performAction(c *cli.Context, logger logger.Interface) error {
 		}
 	}
 	fmt.Fprintln(c.App.Writer, strings.Repeat("-", 140))
-	fmt.Fprintf(c.App.Writer, "Toolkit-managed dynamic vHCUs: %d\n", len(states))
+	dynamicCount := 0
+	for _, st := range states {
+		if st.VdevIndex >= 0 {
+			dynamicCount++
+		}
+	}
+	fmt.Fprintf(c.App.Writer, "Toolkit-managed dynamic vHCUs: %d\n", dynamicCount)
 	// Iterate devices in index order: a map range would make the output of
 	// two identical runs differ and break snapshot-style comparison.
 	devices := make([]int, 0, len(owned))

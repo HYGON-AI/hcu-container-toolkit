@@ -211,7 +211,7 @@ func (s Snapshot) Print(w io.Writer) error {
 		if len(c.Denied) > 0 {
 			verdict = "denied: " + strings.Join(c.Denied, "; ")
 		}
-		fmt.Fprintf(w, "pci=%s driver=%d present=%t policy=%s new-whole-card=%s\n", c.BusID, c.DriverIndex, c.Present, policy, verdict)
+		fmt.Fprintf(w, "pci=%s driver=%d present=%t detached=%t policy=%s new-whole-card=%s\n", c.BusID, c.DriverIndex, c.Present, c.Policy.Detached, policy, verdict)
 		slices.SortFunc(c.Whole, func(a, b admission.Lease) int { return strings.Compare(a.Token, b.Token) })
 		seen := map[string]bool{}
 		for _, l := range c.Whole {
