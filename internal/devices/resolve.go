@@ -28,22 +28,18 @@ type Card struct {
 
 func BusIDs() ([]string, error) {
 	patterns := []string{"/sys/module/hy*cu/drivers/pci:hy*cu/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*", "/sys/module/hy*cu/drivers/pci:amdgpu/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*"}
+	var buses []string
 	for _, pattern := range patterns {
 		paths, err := filepath.Glob(pattern)
 		if err != nil {
 			return nil, err
 		}
-		if len(paths) == 0 {
-			continue
-		}
-		var buses []string
 		for _, path := range paths {
 			buses = append(buses, strings.ToLower(filepath.Base(path)))
 		}
-		slices.Sort(buses)
-		return slices.Compact(buses), nil
 	}
-	return nil, nil
+	slices.Sort(buses)
+	return slices.Compact(buses), nil
 }
 
 // BusForDRM follows the actual sysfs relationship, including platform/XCP
