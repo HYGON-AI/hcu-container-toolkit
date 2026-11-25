@@ -358,46 +358,55 @@ func decodeTrackerData(r io.Reader) (hcu_tracker_data_t, error) {
 		}
 	}
 
-	// Tokens must retain one owner across legacy migration and sibling DRM slots.
-	owners := map[string]string{}
-	validateOwners := func(status hcu_status_t) error {
-		check := func(token, owner string) error {
-			if token == "" || owner == "" || !slices.Contains(status.ContainerIds, owner) {
-				return fmt.Errorf("invalid reservation owner")
-			}
-			if previous, ok := owners[token]; ok && previous != owner {
-				return fmt.Errorf("conflicting reservation owner for token %s", token)
-			}
-			owners[token] = owner
-			return nil
-		}
-		for token, owner := range status.Reservations {
-			if err := check(token, owner); err != nil {
-				return err
-			}
-		}
-		for owner, token := range status.ContainerLeases {
-			if err := check(token, owner); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	for _, status := range data.HCUsStatus {
-		if err := validateOwners(status); err != nil {
-			return data, err
-		}
-	}
-	for _, status := range data.Detached {
-		if err := validateOwners(status); err != nil {
-			return data, err
-		}
+	if _, err := reservationOwners(data); err != nil {
+		return data, err
 	}
 	if len(data.Buses) > 0 && len(data.Buses) != len(data.HCUsStatus) {
 		return data, fmt.Errorf("incomplete stable tracker identities")
 	}
 
 	return data, nil
+}
+
+// reservationOwners validates and indexes every scoped reservation in the
+// tracker file. A token is an allocation incarnation and must have one owner
+// across all physical cards, including detached records and sibling DRM slots.
+func reservationOwners(data hcu_tracker_data_t) (map[string]string, error) {
+	owners := map[string]string{}
+	check := func(status hcu_status_t, token, owner string) error {
+		if token == "" || owner == "" || !slices.Contains(status.ContainerIds, owner) {
+			return fmt.Errorf("invalid reservation owner")
+		}
+		if previous, ok := owners[token]; ok && previous != owner {
+			return fmt.Errorf("conflicting reservation owner for token %s", token)
+		}
+		owners[token] = owner
+		return nil
+	}
+	checkStatus := func(status hcu_status_t) error {
+		for token, owner := range status.Reservations {
+			if err := check(status, token, owner); err != nil {
+				return err
+			}
+		}
+		for owner, token := range status.ContainerLeases {
+			if err := check(status, token, owner); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, status := range data.HCUsStatus {
+		if err := checkStatus(status); err != nil {
+			return nil, err
+		}
+	}
+	for _, status := range data.Detached {
+		if err := checkStatus(status); err != nil {
+			return nil, err
+		}
+	}
+	return owners, nil
 }
 
 func writeHCUTrackerFile(hcuTrackerData hcu_tracker_data_t) error {
@@ -1003,6 +1012,15 @@ func (t *hcu_tracker_t) reserve(hcus, id, token string) ([]int, error) {
 	}
 	if !valid {
 		return nil, fmt.Errorf("HCU topology changed")
+	}
+	owners, err := reservationOwners(data)
+	if err != nil {
+		return nil, err
+	}
+	if token != "" {
+		if owner, exists := owners[token]; exists && owner != id {
+			return nil, fmt.Errorf("reservation token belongs to another container")
+		}
 	}
 	// Validate every target before modifying any card.
 	for _, idx := range ids {

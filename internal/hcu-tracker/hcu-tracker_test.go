@@ -159,3 +159,25 @@ func TestSameContainerIDInDifferentScopesUsesIndependentTokens(t *testing.T) {
 		t.Fatal("legacy hook removed scoped owner")
 	}
 }
+
+func TestReservationTokenOwnerIsGlobalAcrossCards(t *testing.T) {
+	tracker, data := testTracker(t, true, map[int]hcu_status_t{
+		0: {Accessibility: SHARED_ACCESS},
+		1: {Accessibility: SHARED_ACCESS},
+	})
+	tracker.parseHCUsList = func(hcus string) ([]int, []string, []string, error) {
+		if hcus == "0" {
+			return []int{0}, nil, nil, nil
+		}
+		return []int{1}, nil, nil, nil
+	}
+	if _, err := tracker.ReserveHCUsWithToken("0", "owner-a", "shared-token"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tracker.ReserveHCUsWithToken("1", "owner-b", "shared-token"); err == nil {
+		t.Fatal("the same token was accepted for a different owner on another card")
+	}
+	if reservationCount(data.HCUsStatus[1]) != 0 {
+		t.Fatal("cross-card token conflict partially reserved the target card")
+	}
+}
