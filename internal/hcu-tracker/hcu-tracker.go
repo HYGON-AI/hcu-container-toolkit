@@ -358,6 +358,45 @@ func decodeTrackerData(r io.Reader) (hcu_tracker_data_t, error) {
 		}
 	}
 
+	// Tokens must retain one owner across legacy migration and sibling DRM slots.
+	owners := map[string]string{}
+	validateOwners := func(status hcu_status_t) error {
+		check := func(token, owner string) error {
+			if token == "" || owner == "" || !slices.Contains(status.ContainerIds, owner) {
+				return fmt.Errorf("invalid reservation owner")
+			}
+			if previous, ok := owners[token]; ok && previous != owner {
+				return fmt.Errorf("conflicting reservation owner for token %s", token)
+			}
+			owners[token] = owner
+			return nil
+		}
+		for token, owner := range status.Reservations {
+			if err := check(token, owner); err != nil {
+				return err
+			}
+		}
+		for owner, token := range status.ContainerLeases {
+			if err := check(token, owner); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, status := range data.HCUsStatus {
+		if err := validateOwners(status); err != nil {
+			return data, err
+		}
+	}
+	for _, status := range data.Detached {
+		if err := validateOwners(status); err != nil {
+			return data, err
+		}
+	}
+	if len(data.Buses) > 0 && len(data.Buses) != len(data.HCUsStatus) {
+		return data, fmt.Errorf("incomplete stable tracker identities")
+	}
+
 	return data, nil
 }
 

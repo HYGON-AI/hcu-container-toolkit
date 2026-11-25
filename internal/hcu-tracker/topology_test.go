@@ -7,6 +7,7 @@ package hcuTracker
 
 import (
 	"hcu-container-toolkit/internal/hyhcu"
+	"strings"
 	"testing"
 )
 
@@ -56,5 +57,16 @@ func TestReleaseUsesRecordedIdentityWithoutQueryingHardware(t *testing.T) {
 	}
 	if reservationCount(data.HCUsStatus[0]) != 0 {
 		t.Fatal("owner not released")
+	}
+}
+
+func TestConflictingTokenOwnersRejectedBeforeMigration(t *testing.T) {
+	for _, data := range []string{
+		`{"hcusStatus":{"0":{"containerIds":["a","b"],"containerLeases":{"a":"token"},"reservations":{"token":"b"}}},"hcusInfo":{"0":{}}}`,
+		`{"hcusStatus":{"0":{"containerIds":["a"],"reservations":{"token":"a"}},"1":{"containerIds":["b"],"reservations":{"token":"b"}}},"hcusInfo":{"0":{},"1":{}}}`,
+	} {
+		if _, err := decodeTrackerData(strings.NewReader(data)); err == nil {
+			t.Fatal("conflicting token owners accepted")
+		}
 	}
 }
