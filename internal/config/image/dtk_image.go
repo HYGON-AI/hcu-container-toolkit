@@ -7,8 +7,8 @@ package image
 
 import (
 	"bufio"
-	"crypto/sha256"
 	"fmt"
+	physicaldevices "hcu-container-toolkit/internal/devices"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -390,7 +390,7 @@ func (i DTK) ResolveVHCUDevices() ([]VirtualDevice, error) {
 		}
 		seen[idx] = true
 		path := fmt.Sprintf("/etc/vdev/vdev%d.conf", idx)
-		data, err := os.ReadFile(path)
+		data, identity, err := physicaldevices.ReadVirtualConfig(path)
 		if err != nil {
 			return nil, fmt.Errorf("read vHCU configuration: %w", err)
 		}
@@ -398,7 +398,7 @@ func (i DTK) ResolveVHCUDevices() ([]VirtualDevice, error) {
 		if len(matches) != 1 {
 			return nil, fmt.Errorf("vHCU %d has missing or ambiguous parent PCI identity", idx)
 		}
-		result = append(result, VirtualDevice{Identity: fmt.Sprintf("%x", sha256.Sum256(data)), Index: idx, BusID: strings.ToLower(matches[0][1])})
+		result = append(result, VirtualDevice{Identity: identity, Index: idx, BusID: strings.ToLower(matches[0][1])})
 	}
 	return result, nil
 }

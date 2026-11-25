@@ -7,19 +7,17 @@ package vhcu
 
 import (
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"hcu-container-toolkit/internal/admission"
+	"hcu-container-toolkit/internal/devices"
 	"hcu-container-toolkit/internal/logger"
 )
 
@@ -562,25 +560,8 @@ func readBootID() (string, error) {
 }
 
 func (m *Manager) confIdentity(vdev int) (string, error) {
-	path := m.confPath(vdev)
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	digest := sha256.New()
-	if _, err := io.Copy(digest, f); err != nil {
-		return "", err
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return "", fmt.Errorf("cannot identify configuration inode")
-	}
-	return fmt.Sprintf("%v:%v:%d:%x", stat.Dev, stat.Ino, info.ModTime().UnixNano(), digest.Sum(nil)), nil
+	_, identity, err := devices.ReadVirtualConfig(m.confPath(vdev))
+	return identity, err
 }
 
 func (m *Manager) removeOwnedConfFiles(st *State) error {
