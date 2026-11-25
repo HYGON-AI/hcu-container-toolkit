@@ -307,7 +307,7 @@ func (m *Manager) reuseWholeCardLease(id string, req *Request) (*Allocation, err
 			if req.Device != "" && req.Device != strconv.Itoa(p.Index) {
 				return nil, fmt.Errorf("dynamic request changed leased device")
 			}
-			if req.Cores != 100 || req.MemMiB != p.MemoryMiB {
+			if !IsFullCardRequest(req.Cores, req.MemMiB, p.MemoryMiB) {
 				return nil, fmt.Errorf("dynamic request conflicts with existing whole-card lease")
 			}
 			rows, err := m.backend.ListVDevices(p.Index)

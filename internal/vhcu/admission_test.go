@@ -89,7 +89,10 @@ func TestFullCardSelectionAndCommitShareAdmissionLock(t *testing.T) {
 		t.Fatalf("conflicting allocations both admitted: errors=%d creates=%v", errors, b.createCalls)
 	}
 	// Replaying the same full-card owner reuses its lease instead of excluding itself.
-	alloc, err := m.Allocate("whole", &Request{Cores: 100, MemMiB: 65536})
+	// A replay may carry a memory ask above the physical total: the original
+	// whole-card lease already establishes the mount scope, and full-card
+	// matching uses the same >= semantics as initial allocation.
+	alloc, err := m.Allocate("whole", &Request{Cores: 100, MemMiB: 70000})
 	if err != nil || !alloc.FullCard || !alloc.Reused {
 		t.Fatalf("whole replay failed: %+v %v", alloc, err)
 	}
