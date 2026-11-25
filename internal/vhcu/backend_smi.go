@@ -8,11 +8,10 @@ package vhcu
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os/exec"
-	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -37,7 +36,7 @@ const smiCommandTimeout = 15 * time.Second
 //	Usage memory: 12582912 bytes (0.02%)
 //
 // Memory is reported in bytes; that command does not report the PCI BDF, so
-// BusID is filled from sysfs (see fillBusIDs).
+// BusID is obtained from the same driver's --showbus --json device identities.
 type smiBackend struct {
 	path string
 	// run executes hy-smi with the given args and returns combined output.
@@ -95,7 +94,35 @@ func (b *smiBackend) PhysicalDevices() ([]PhysicalDevice, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse `hy-smi virtual --show-device-info` output: %v", err)
 	}
-	fillBusIDs(devices)
+	missing := false
+	for _, d := range devices {
+		missing = missing || d.BusID == ""
+	}
+	if missing {
+		out, err := b.run("--showbus", "--json")
+		if err != nil {
+			return nil, fmt.Errorf("cannot query driver PCI identities: %w", err)
+		}
+		identities, err := parseBusIdentities(out)
+		if err != nil {
+			return nil, err
+		}
+		for i := range devices {
+			bus, ok := identities[devices[i].Index]
+			if !ok || (devices[i].BusID != "" && !strings.EqualFold(devices[i].BusID, bus)) {
+				return nil, fmt.Errorf("missing or conflicting PCI identity for physical device %d", devices[i].Index)
+			}
+			devices[i].BusID = bus
+		}
+	}
+	seen := map[string]bool{}
+	for i := range devices {
+		devices[i].BusID = strings.ToLower(devices[i].BusID)
+		if !busIdentityRe.MatchString(devices[i].BusID) || seen[devices[i].BusID] {
+			return nil, fmt.Errorf("invalid or ambiguous physical PCI identity %q", devices[i].BusID)
+		}
+		seen[devices[i].BusID] = true
+	}
 	return devices, nil
 }
 
@@ -464,61 +491,36 @@ func toMiB(value, unit string) int {
 	}
 }
 
-// fillBusIDs maps physical device indices to PCI BDFs using the same sysfs
-// scan and ordering as the whole-card mount path (internal/modifier). The
-// `--show-device-info` output does not carry the BDF. When the sysfs list
-// size disagrees with the driver-reported device count the mapping is
-// ambiguous, so BusIDs are left empty and admission rejects the unknown
-// identity. The fallback retains the driver's existing sorted-enumeration
-// convention; static vHCU mounting also verifies its configuration parent.
-func fillBusIDs(devices []PhysicalDevice) {
-	needsFill := false
-	for _, d := range devices {
-		if d.BusID == "" {
-			needsFill = true
-			break
-		}
-	}
-	if !needsFill {
-		return
-	}
+// The management CLI reports card indices and their actual PCI identities.
+// Never infer that relation from sysfs sorting: DRM and physical indices can
+// differ on partitioned hosts and after changes to enumeration order.
+var busIdentityRe = regexp.MustCompile(`^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$`)
+var busCardRe = regexp.MustCompile(`^card([0-9]+)$`)
+var busValueRe = regexp.MustCompile(`(?i)^([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])(?:\s+-->.*)?$`)
 
-	busIDs := sysfsBusIDs()
-	if len(busIDs) != len(devices) {
-		return
+func parseBusIdentities(out string) (map[int]string, error) {
+	var cards map[string]map[string]string
+	if err := json.Unmarshal([]byte(out), &cards); err != nil {
+		return nil, fmt.Errorf("invalid driver PCI identity JSON: %w", err)
 	}
-	sort.Slice(devices, func(i, j int) bool { return devices[i].Index < devices[j].Index })
-	for i := range devices {
-		if devices[i].BusID == "" {
-			devices[i].BusID = busIDs[i]
+	if len(cards) == 0 {
+		return nil, fmt.Errorf("driver returned no PCI identities")
+	}
+	result := map[int]string{}
+	for key, row := range cards {
+		idx := busCardRe.FindStringSubmatch(key)
+		bus := busValueRe.FindStringSubmatch(strings.TrimSpace(row["PCI Bus"]))
+		if len(idx) != 2 || len(bus) != 2 {
+			return nil, fmt.Errorf("unknown driver PCI identity %q", key)
 		}
-	}
-}
-
-// sysfsBusIDs returns the PCI BDFs of HCU devices in sorted order.
-func sysfsBusIDs() []string {
-	patterns := []string{
-		"/sys/module/hy*cu/drivers/pci:hy*cu/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*",
-		"/sys/module/hy*cu/drivers/pci:amdgpu/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*",
-	}
-	var busIDs []string
-	seen := make(map[string]bool)
-	for _, pattern := range patterns {
-		matches, err := filepath.Glob(pattern)
+		n, err := strconv.Atoi(idx[1])
 		if err != nil {
-			continue
+			return nil, err
 		}
-		sort.Strings(matches)
-		for _, path := range matches {
-			base := filepath.Base(path)
-			if !seen[base] {
-				seen[base] = true
-				busIDs = append(busIDs, base)
-			}
+		if _, exists := result[n]; exists {
+			return nil, fmt.Errorf("duplicate driver index %d", n)
 		}
-		if len(busIDs) > 0 {
-			break
-		}
+		result[n] = strings.ToLower(bus[1])
 	}
-	return busIDs
+	return result, nil
 }
