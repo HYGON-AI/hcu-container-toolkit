@@ -42,6 +42,7 @@ func TestAdmissionInventory(t *testing.T) {
 		wantErr  bool
 	}{
 		{name: "empty card whole", whole: whole},
+		{name: "virtual access lease blocks whole after driver removal", whole: whole, leases: []admission.Lease{{VirtualDevices: []admission.VirtualDevice{{Index: 7, BusID: bus, Identity: "x"}}}}, wantErr: true},
 		{name: "unmounted admin vdev blocks whole", whole: whole, rows: []vhcu.VDeviceInfo{instance}, wantErr: true},
 		{name: "dynamic vdev blocks whole", whole: whole, rows: []vhcu.VDeviceInfo{instance}, states: []*vhcu.State{{PciBusID: bus, Phase: vhcu.PhaseActive}}, wantErr: true},
 		{name: "pending creation blocks whole", whole: whole, states: []*vhcu.State{{PciBusID: bus, Phase: vhcu.PhasePending}}, wantErr: true},
@@ -129,5 +130,26 @@ func TestWholeReservationReplayRollbackPreservesOwner(t *testing.T) {
 	leases, err := store.Leases()
 	if err != nil || len(leases) != 1 || len(tracker.tokens) != 1 {
 		t.Fatalf("replay rollback removed owner: %v %v", leases, err)
+	}
+}
+
+func TestStaticAccessRollbackNeverTouchesTrackerOrDriver(t *testing.T) {
+	s := &admission.Store{Dir: t.TempDir(), Timeout: time.Second}
+	// Unimplemented tracker methods panic if static access calls into them.
+	tracker := &reservationTracker{}
+	var cleanup func() error
+	if err := s.WithLock(func(tx *admission.Transaction) error {
+		_, release, err := reserveDeviceAccess(s, tx, tracker, "static", nil, nil, nil, []admission.VirtualDevice{{Index: 7, BusID: "bus", Identity: "config"}})
+		cleanup = release
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	leases, err := s.Leases()
+	if err != nil || len(leases) != 0 {
+		t.Fatalf("leaked static lease %v %v", leases, err)
 	}
 }

@@ -7,6 +7,7 @@ package image
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -364,8 +365,9 @@ func (i DTK) WithWholeDevices(busIDs []string, token string) DTK {
 }
 
 type VirtualDevice struct {
-	Index int
-	BusID string
+	Identity string
+	Index    int
+	BusID    string
 }
 
 // ResolveVHCUDevices validates every requested configuration rather than
@@ -396,7 +398,7 @@ func (i DTK) ResolveVHCUDevices() ([]VirtualDevice, error) {
 		if len(matches) != 1 {
 			return nil, fmt.Errorf("vHCU %d has missing or ambiguous parent PCI identity", idx)
 		}
-		result = append(result, VirtualDevice{Index: idx, BusID: strings.ToLower(matches[0][1])})
+		result = append(result, VirtualDevice{Identity: fmt.Sprintf("%x", sha256.Sum256(data)), Index: idx, BusID: strings.ToLower(matches[0][1])})
 	}
 	return result, nil
 }

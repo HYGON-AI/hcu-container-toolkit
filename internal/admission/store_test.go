@@ -90,3 +90,37 @@ func TestIndependentStoreInstancesShareGlobalTransaction(t *testing.T) {
 		}
 	}
 }
+
+func TestVirtualAccessLeasesAreScopedAndBlockWholeCards(t *testing.T) {
+	s := &Store{Dir: t.TempDir(), Timeout: time.Second}
+	err := s.WithLock(func(tx *Transaction) error {
+		v := []VirtualDevice{{Index: 7, BusID: "bus", Identity: "original"}}
+		first, _, err := tx.AcquireDevices("same", []string{"/one"}, nil, v)
+		if err != nil {
+			return err
+		}
+		if _, _, err := tx.AcquireDevices("same", []string{"/two"}, nil, v); err != nil {
+			return err
+		}
+		if _, _, err := tx.Acquire("whole", nil, []string{"bus"}); err == nil {
+			t.Fatal("virtual lease did not block whole card")
+		}
+		if _, _, err := tx.AcquireDevices("changed", nil, nil, []VirtualDevice{{Index: 7, BusID: "bus", Identity: "replacement"}}); err == nil {
+			t.Fatal("replaced index accepted")
+		}
+		if err := tx.Release("same", first.Token); err != nil {
+			return err
+		}
+		leases, err := tx.Leases()
+		if err != nil {
+			return err
+		}
+		if len(leases) != 1 || len(leases[0].VirtualDevices) != 1 || Occupied(leases, "bus") {
+			t.Fatal("scope isolation or whole-card classification failed")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

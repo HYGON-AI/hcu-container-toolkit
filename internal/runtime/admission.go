@@ -71,9 +71,7 @@ func prepareAdmission(cfg *config.Config, img image.DTK, tx *admission.Transacti
 			ids = append(ids, strconv.Itoa(idx))
 		}
 	}
-	if len(buses) == 0 {
-		return img.WithVirtualDevices(virtual).WithWholeDevices(nil, ""), nil, nil
-	}
+
 	if _, err := dynamicVHCUHookPath(&logger.NullLogger{}, cfg.HCUCTKConfig.Path); err != nil {
 		return img, nil, err
 	}
@@ -81,21 +79,28 @@ func prepareAdmission(cfg *config.Config, img image.DTK, tx *admission.Transacti
 	if err != nil {
 		return img, nil, err
 	}
-	token, cleanup, err := reserveWholeCards(admission.Default(), tx, tracker, img.ContainerId, scope, buses, ids)
+	var access []admission.VirtualDevice
+	for _, v := range virtual {
+		access = append(access, admission.VirtualDevice{Index: v.Index, BusID: v.BusID, Identity: v.Identity})
+	}
+	token, cleanup, err := reserveDeviceAccess(admission.Default(), tx, tracker, img.ContainerId, scope, buses, ids, access)
 	if err != nil {
 		return img, nil, err
 	}
-	return img.WithWholeDevices(buses, token), cleanup, nil
+	return img.WithVirtualDevices(virtual).WithWholeDevices(buses, token), cleanup, nil
 }
 
 // reserveWholeCards commits both ledgers and binds rollback to this attempt's
 // token. Keeping this independent of hardware inspection also lets tests drive
 // construction failures and cleanup after the admission transaction has ended.
 func reserveWholeCards(store *admission.Store, tx *admission.Transaction, tracker hcuTracker.Interface, id string, scope, buses, ids []string) (string, func() error, error) {
+	return reserveDeviceAccess(store, tx, tracker, id, scope, buses, ids, nil)
+}
+func reserveDeviceAccess(store *admission.Store, tx *admission.Transaction, tracker hcuTracker.Interface, id string, scope, buses, ids []string, virtual []admission.VirtualDevice) (string, func() error, error) {
 	if !tx.BelongsTo(store) {
 		return "", nil, fmt.Errorf("whole-card reservation requires its admission transaction")
 	}
-	lease, reused, err := tx.Acquire(id, scope, buses)
+	lease, reused, err := tx.AcquireDevices(id, scope, buses, virtual)
 	if err != nil {
 		return "", nil, err
 	}
@@ -105,8 +110,10 @@ func reserveWholeCards(store *admission.Store, tx *admission.Transaction, tracke
 			return nil
 		}
 		release := func(active *admission.Transaction) error {
-			if err := tracker.ReleaseReservation(id, lease.Token); err != nil {
-				return err
+			if len(ids) > 0 {
+				if err := tracker.ReleaseReservation(id, lease.Token); err != nil {
+					return err
+				}
 			}
 			return active.Release(id, lease.Token)
 		}
@@ -115,8 +122,10 @@ func reserveWholeCards(store *admission.Store, tx *admission.Transaction, tracke
 		}
 		return store.WithLock(release)
 	}
-	if _, err := tracker.ReserveHCUsWithToken(strings.Join(ids, ","), id, lease.Token); err != nil {
-		return "", nil, errors.Join(err, cleanup())
+	if len(ids) > 0 {
+		if _, err := tracker.ReserveHCUsWithToken(strings.Join(ids, ","), id, lease.Token); err != nil {
+			return "", nil, errors.Join(err, cleanup())
+		}
 	}
 	return lease.Token, cleanup, nil
 }
@@ -156,6 +165,13 @@ func checkAdmissionInventory(whole []devices.Card, virtual []image.VirtualDevice
 		return rows, nil
 	}
 	for _, c := range whole {
+		for _, l := range leases {
+			for _, v := range l.VirtualDevices {
+				if v.BusID == c.BusID {
+					return fmt.Errorf("card %s has virtual access lease %s", c.BusID, l.Token)
+				}
+			}
+		}
 		if backend != nil {
 			rows, err := query(c.BusID)
 			if err != nil {

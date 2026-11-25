@@ -9,6 +9,7 @@ package admission
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -23,16 +25,24 @@ import (
 
 const DefaultDir = "/run/hcu-container-toolkit/admission"
 
+// VirtualDevice records access, never permission to stop or destroy a vdev.
+type VirtualDevice struct {
+	Index    int    `json:"index"`
+	BusID    string `json:"busID"`
+	Identity string `json:"identity"`
+}
+
 type Lease struct {
-	Token          string    `json:"token"`
-	ContainerID    string    `json:"containerID"`
-	RuntimeCommand []string  `json:"runtimeCommand"`
-	BusIDs         []string  `json:"busIDs"`
-	CreatedAt      time.Time `json:"createdAt"`
-	LeaseAt        time.Time `json:"leaseAt"`
-	BootID         string    `json:"bootID"`
-	CreatorPID     int       `json:"creatorPID"`
-	CreatorStart   string    `json:"creatorStart"`
+	VirtualDevices []VirtualDevice `json:"virtualDevices,omitempty"`
+	Token          string          `json:"token"`
+	ContainerID    string          `json:"containerID"`
+	RuntimeCommand []string        `json:"runtimeCommand"`
+	BusIDs         []string        `json:"busIDs"`
+	CreatedAt      time.Time       `json:"createdAt"`
+	LeaseAt        time.Time       `json:"leaseAt"`
+	BootID         string          `json:"bootID"`
+	CreatorPID     int             `json:"creatorPID"`
+	CreatorStart   string          `json:"creatorStart"`
 }
 
 type Store struct {
@@ -93,8 +103,13 @@ func (s *Store) Leases() ([]Lease, error) {
 	}
 	tokens := map[string]bool{}
 	for _, l := range leases {
-		if len(l.Token) != 32 || l.ContainerID == "" || len(l.BusIDs) == 0 || tokens[l.Token] || l.CreatedAt.IsZero() || slices.Contains(l.BusIDs, "") {
+		if len(l.Token) != 32 || l.ContainerID == "" || (len(l.BusIDs) == 0 && len(l.VirtualDevices) == 0) || tokens[l.Token] || l.CreatedAt.IsZero() || slices.Contains(l.BusIDs, "") {
 			return nil, fmt.Errorf("invalid admission lease")
+		}
+		for _, v := range l.VirtualDevices {
+			if v.Index < 0 || v.BusID == "" || v.Identity == "" {
+				return nil, fmt.Errorf("invalid virtual access lease")
+			}
 		}
 		tokens[l.Token] = true
 	}
@@ -134,8 +149,27 @@ func (tx *Transaction) save(leases []Lease) error {
 // Acquire records one whole-card request, atomically across all requested cards.
 // Policy and driver checks must complete under this transaction before calling.
 func (tx *Transaction) Acquire(id string, runtime []string, buses []string) (*Lease, bool, error) {
-	if id == "" || len(buses) == 0 || slices.Contains(buses, "") {
+	return tx.AcquireDevices(id, runtime, buses, nil)
+}
+
+// AcquireDevices records whole-card and virtual access in one owner lease.
+// Virtual access uses configuration identity and is shared by default.
+func (tx *Transaction) AcquireDevices(id string, runtime []string, buses []string, virtual []VirtualDevice) (*Lease, bool, error) {
+	if id == "" || (len(buses) == 0 && len(virtual) == 0) || slices.Contains(buses, "") {
 		return nil, false, fmt.Errorf("empty admission owner or device set")
+	}
+	virtual = slices.Clone(virtual)
+	slices.SortFunc(virtual, func(a, b VirtualDevice) int {
+		if n := strings.Compare(a.BusID, b.BusID); n != 0 {
+			return n
+		}
+		return cmp.Compare(a.Index, b.Index)
+	})
+	virtual = slices.Compact(virtual)
+	for _, v := range virtual {
+		if v.Index < 0 || v.BusID == "" || v.Identity == "" || slices.Contains(buses, v.BusID) {
+			return nil, false, fmt.Errorf("invalid or conflicting virtual access request")
+		}
 	}
 	buses = slices.Clone(buses)
 	slices.Sort(buses)
@@ -144,10 +178,27 @@ func (tx *Transaction) Acquire(id string, runtime []string, buses []string) (*Le
 	if err != nil {
 		return nil, false, err
 	}
+	for _, l := range leases {
+		for _, v := range l.VirtualDevices {
+			if slices.Contains(buses, v.BusID) {
+				return nil, false, fmt.Errorf("card %s has virtual access leases", v.BusID)
+			}
+		}
+		for _, v := range virtual {
+			if slices.Contains(l.BusIDs, v.BusID) {
+				return nil, false, fmt.Errorf("card %s has whole-card access", v.BusID)
+			}
+			for _, old := range l.VirtualDevices {
+				if old.Index == v.Index && (old.BusID != v.BusID || old.Identity != v.Identity) {
+					return nil, false, fmt.Errorf("vHCU %d has an unreconciled access identity", v.Index)
+				}
+			}
+		}
+	}
 	for i := range leases {
 		l := &leases[i]
 		if l.ContainerID == id && slices.Equal(l.RuntimeCommand, runtime) {
-			if !slices.Equal(l.BusIDs, buses) {
+			if !slices.Equal(l.BusIDs, buses) || !slices.Equal(l.VirtualDevices, virtual) {
 				return nil, false, fmt.Errorf("container already holds a different whole-card lease")
 			}
 			if err := tx.Refresh(l); err != nil {
@@ -160,7 +211,7 @@ func (tx *Transaction) Acquire(id string, runtime []string, buses []string) (*Le
 	if _, err := rand.Read(token); err != nil {
 		return nil, false, err
 	}
-	l := Lease{Token: hex.EncodeToString(token), ContainerID: id, RuntimeCommand: slices.Clone(runtime), BusIDs: buses, CreatedAt: time.Now().UTC()}
+	l := Lease{VirtualDevices: virtual, Token: hex.EncodeToString(token), ContainerID: id, RuntimeCommand: slices.Clone(runtime), BusIDs: buses, CreatedAt: time.Now().UTC()}
 	l.LeaseAt = l.CreatedAt
 	l.BootID = bootID()
 	l.CreatorPID = os.Getpid()

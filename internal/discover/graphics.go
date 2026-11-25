@@ -145,6 +145,9 @@ func NewCommonHCUDiscoverer(logger logger.Interface, hcuCDIHookPath string, driv
 		trackHook = CreateTrackHook(hcuCDIHookPath, containerImage.ContainerId, containerImage.ReservationToken)
 	}
 
+	if containerImage.ReservationToken != "" {
+		trackHook = CreateTrackHook(hcuCDIHookPath, containerImage.ContainerId, containerImage.ReservationToken)
+	}
 	var strategyMount Discover
 
 	if len(devicePluginMode) > 0 {

@@ -412,6 +412,22 @@ func (m *Manager) releaseState(st *State) error {
 	if st.Phase == PhasePending || st.Phase == PhaseCreating || st.VdevIndex == Unset {
 		return m.keepPending(st, fmt.Errorf("allocation for %s is unresolved; operator review required (candidates=%v)", st.ContainerID, st.Candidates))
 	}
+	if m.admissionStore != nil {
+		leases, err := m.admissionStore.Leases()
+		if err != nil {
+			return err
+		}
+		for _, l := range leases {
+			if l.ContainerID == st.ContainerID && slices.Equal(l.RuntimeCommand, st.RuntimeCommand) {
+				continue
+			}
+			for _, v := range l.VirtualDevices {
+				if v.Index == st.VdevIndex {
+					return fmt.Errorf("vHCU %d still has access lease %s; preserving allocation", st.VdevIndex, l.Token)
+				}
+			}
+		}
+	}
 	exists, err := m.ownedVdevExists(st)
 	if err != nil {
 		return err

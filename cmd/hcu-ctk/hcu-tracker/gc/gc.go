@@ -15,7 +15,7 @@ import (
 )
 
 func NewCommand() *cli.Command {
-	return &cli.Command{Name: "gc", Usage: "Reconcile whole-card leases whose scoped OCI containers no longer exist", Action: func(c *cli.Context) error {
+	return &cli.Command{Name: "gc", Usage: "Reconcile device access leases whose scoped OCI containers no longer exist", Action: func(c *cli.Context) error {
 		tracker, err := hcuTracker.New()
 		if err != nil {
 			return err
@@ -24,7 +24,12 @@ func NewCommand() *cli.Command {
 			result, err := tx.Collect(2*time.Minute, func(l admission.Lease) (bool, error) {
 				state, err := vhcu.ProbeRuntime(&vhcu.State{ContainerID: l.ContainerID, RuntimeCommand: l.RuntimeCommand})
 				return state == vhcu.ContainerAbsent, err
-			}, func(l admission.Lease) error { return tracker.ReleaseReservation(l.ContainerID, l.Token) })
+			}, func(l admission.Lease) error {
+				if len(l.BusIDs) == 0 {
+					return nil
+				}
+				return tracker.ReleaseReservation(l.ContainerID, l.Token)
+			})
 			if err != nil {
 				return err
 			}
@@ -35,7 +40,7 @@ func NewCommand() *cli.Command {
 				fmt.Fprintf(c.App.Writer, "Preserved %s: %s\n", token, reason)
 			}
 			if len(result.Released) == 0 && len(result.Deferred) == 0 {
-				fmt.Fprintln(c.App.Writer, "No whole-card leases to reclaim")
+				fmt.Fprintln(c.App.Writer, "No device access leases to reclaim")
 			}
 			return nil
 		})
