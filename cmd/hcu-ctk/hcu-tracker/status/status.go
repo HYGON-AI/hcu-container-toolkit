@@ -7,10 +7,8 @@ package status
 
 import (
 	"fmt"
-	"hcu-container-toolkit/internal/admission"
 	"hcu-container-toolkit/internal/config"
-	hcuTracker "hcu-container-toolkit/internal/hcu-tracker"
-	"hcu-container-toolkit/internal/vhcu"
+	"hcu-container-toolkit/internal/inventory"
 	"os/user"
 
 	"hcu-container-toolkit/internal/logger"
@@ -54,47 +52,13 @@ func validateGenOptions(c *cli.Context) error {
 }
 
 func performAction(c *cli.Context) error {
-	hcuTracker, err := hcuTracker.New()
-	if err != nil {
-		return fmt.Errorf("Failed to create HCU tracker, Error: %v", err)
-	}
-
-	err = hcuTracker.ShowStatus()
-	if err != nil {
-		return fmt.Errorf("Failed to show HCUs status, Error: %v", err)
-	}
-
-	leases, err := admission.Default().Leases()
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(c.App.Writer, "Whole-card admission leases: %d\n", len(leases))
-	for _, l := range leases {
-		fmt.Fprintf(c.App.Writer, "  container=%s cards=%v lease=%s\n", l.ContainerID, l.BusIDs, l.Token)
-	}
 	cfg, err := config.GetConfig()
 	if err != nil {
 		return err
 	}
-	backend, cards, err := vhcu.InspectionBackend(cfg.HCUContainerRuntimeConfig.VHCU.HysmiPath)
+	snapshot, err := inventory.Inspect(cfg)
 	if err != nil {
-		return fmt.Errorf("virtual inventory is unknown: %w", err)
+		return err
 	}
-	if backend == nil {
-		fmt.Fprintln(c.App.Writer, "Virtual-device inventory unsupported on this driver")
-		return nil
-	}
-	for _, card := range cards {
-		rows, err := backend.ListVDevices(card.Index)
-		if err != nil {
-			return err
-		}
-		reason := "no driver vHCUs; other admission checks apply"
-		if len(rows) > 0 {
-			reason = "denied: vHCU instances exist"
-		}
-		fmt.Fprintf(c.App.Writer, "  physical=%d pci=%s vHCUs=%d new-whole-card=%s\n", card.Index, card.BusID, len(rows), reason)
-	}
-
-	return nil
+	return snapshot.Print(c.App.Writer)
 }

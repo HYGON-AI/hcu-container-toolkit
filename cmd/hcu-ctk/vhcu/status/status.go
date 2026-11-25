@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"hcu-container-toolkit/cmd/hcu-ctk/vhcu/common"
+	"hcu-container-toolkit/internal/config"
+	"hcu-container-toolkit/internal/inventory"
 	"hcu-container-toolkit/internal/logger"
 	internalvhcu "hcu-container-toolkit/internal/vhcu"
 
@@ -53,6 +55,18 @@ func validateGenOptions(c *cli.Context) error {
 }
 
 func performAction(c *cli.Context, logger logger.Interface) error {
+	cfg, err := config.GetConfig()
+	if err != nil {
+		return err
+	}
+	snapshot, err := inventory.Inspect(cfg)
+	if err != nil {
+		return err
+	}
+	if err := snapshot.Print(c.App.Writer); err != nil {
+		return err
+	}
+
 	manager, err := common.NewManager(logger)
 	if err != nil {
 		return fmt.Errorf("Failed to create vhcu manager, Error: %v", err)
