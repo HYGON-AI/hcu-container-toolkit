@@ -104,7 +104,7 @@ func TestPolicyChangesPreserveOccupancy(t *testing.T) {
 	if err := tracker.Enable(); err != nil {
 		t.Fatal(err)
 	}
-	if len(data.HCUsStatus[0].ContainerIds) != 2 || data.HCUsStatus[0].ContainerLeases["a"] != "ta" {
+	if len(data.HCUsStatus[0].ContainerIds) != 2 || normalizedStatus(data.HCUsStatus[0]).Reservations["ta"] != "a" {
 		t.Fatal("policy change lost occupancy")
 	}
 }
@@ -130,5 +130,32 @@ func TestIncompleteTrackerStateFailsClosed(t *testing.T) {
 	}
 	if _, err := decodeTrackerData(strings.NewReader(`{"hcusStatus":{"0":{"containerIds":["old","old"]}},"hcusInfo":{"0":{}}}`)); err != nil {
 		t.Fatalf("legacy state rejected: %v", err)
+	}
+}
+
+func TestSameContainerIDInDifferentScopesUsesIndependentTokens(t *testing.T) {
+	tracker, data := testTracker(t, true, map[int]hcu_status_t{0: {Accessibility: SHARED_ACCESS}})
+	for _, tok := range []string{"scope-one", "scope-two"} {
+		if _, err := tracker.ReserveHCUsWithToken("0", "same-id", tok); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if reservationCount(data.HCUsStatus[0]) != 2 {
+		t.Fatal("aliased owners")
+	}
+	if err := tracker.MakeHCUsExclusive("0"); err == nil {
+		t.Fatal("two scoped owners treated as one")
+	}
+	if err := tracker.ReleaseReservation("same-id", "scope-one"); err != nil {
+		t.Fatal(err)
+	}
+	if data.HCUsStatus[0].Reservations["scope-two"] != "same-id" || len(data.HCUsStatus[0].ContainerIds) != 1 {
+		t.Fatal("released another scope")
+	}
+	if err := tracker.ReleaseHCUs("same-id"); err != nil {
+		t.Fatal(err)
+	}
+	if reservationCount(data.HCUsStatus[0]) != 1 {
+		t.Fatal("legacy hook removed scoped owner")
 	}
 }

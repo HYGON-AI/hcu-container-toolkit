@@ -72,6 +72,7 @@ type hcu_status_t struct {
 	// Container Ids of the containers to which the HCU is assigned
 	ContainerIds    []string          `json:"containerIds"`
 	ContainerLeases map[string]string `json:"containerLeases,omitempty"`
+	Reservations    map[string]string `json:"reservations,omitempty"`
 }
 
 type hcu_tracker_data_t struct {
@@ -280,6 +281,7 @@ func readHCUTrackerFile() (hcu_tracker_data_t, error) {
 		for idx, status := range hcuTrackerData.HCUsStatus {
 			status.ContainerIds = nil
 			status.ContainerLeases = nil
+			status.Reservations = nil
 			hcuTrackerData.HCUsStatus[idx] = status
 		}
 		hcuTrackerData.BootID = current
@@ -309,6 +311,11 @@ func decodeTrackerData(r io.Reader) (hcu_tracker_data_t, error) {
 		}
 		if slices.Contains(status.ContainerIds, "") {
 			return data, fmt.Errorf("empty reservation owner on HCU %d", id)
+		}
+		for token, owner := range status.Reservations {
+			if token == "" || owner == "" || !slices.Contains(status.ContainerIds, owner) {
+				return data, fmt.Errorf("inconsistent scoped reservation on HCU %d", id)
+			}
 		}
 		for owner, token := range status.ContainerLeases {
 			if token == "" || !slices.Contains(status.ContainerIds, owner) {
@@ -481,7 +488,7 @@ func (hcuTracker *hcu_tracker_t) Enable() (err error) {
 	}
 
 	for idx, status := range hcusTrackerData.HCUsStatus {
-		if status.Accessibility == EXCLUSIVE_ACCESS && len(status.ContainerIds) > 1 {
+		if status.Accessibility == EXCLUSIVE_ACCESS && reservationCount(status) > 1 {
 			return fmt.Errorf("cannot enable exclusive policy on HCU %d with multiple reservations; change policy to shared first", idx)
 		}
 	}
@@ -746,7 +753,7 @@ func (hcuTracker *hcu_tracker_t) MakeHCUsExclusive(hcus string) (err error) {
 		return fmt.Errorf("invalid HCUs %v ranges %v", invalidHCUs, invalidHCUsRange)
 	}
 	for _, idx := range validHCUs {
-		if len(hcusTrackerData.HCUsStatus[idx].ContainerIds) > 1 {
+		if reservationCount(hcusTrackerData.HCUsStatus[idx]) > 1 {
 			return fmt.Errorf("cannot make HCU %d exclusive: multiple containers are using it", idx)
 		}
 	}
@@ -892,24 +899,29 @@ func (t *hcu_tracker_t) reserve(hcus, id, token string) ([]int, error) {
 		if !ok {
 			return nil, fmt.Errorf("unknown tracker HCU %d", idx)
 		}
-		owns := slices.Contains(status.ContainerIds, id)
-		if owns && status.ContainerLeases[id] != token {
-			return nil, fmt.Errorf("container %s already holds another reservation on HCU %d", id, idx)
+		status = normalizedStatus(status)
+		owns := token != "" && status.Reservations[token] == id
+		legacy := legacyOwners(status)
+		if token == "" {
+			owns = slices.Contains(legacy, id)
 		}
-		if data.Enabled && status.Accessibility == EXCLUSIVE_ACCESS && len(status.ContainerIds) > 0 && !owns {
+		if token != "" && slices.Contains(legacy, id) {
+			return nil, fmt.Errorf("container %s has an unscoped legacy reservation on HCU %d", id, idx)
+		}
+		if owner, exists := status.Reservations[token]; exists && owner != id {
+			return nil, fmt.Errorf("reservation token belongs to another container")
+		}
+		if data.Enabled && status.Accessibility == EXCLUSIVE_ACCESS && reservationCount(status) > 0 && !owns {
 			return nil, fmt.Errorf("HCU %d is exclusive and already in use", idx)
 		}
 	}
 	for _, idx := range ids {
-		status := data.HCUsStatus[idx]
+		status := normalizedStatus(data.HCUsStatus[idx])
 		if !slices.Contains(status.ContainerIds, id) {
 			status.ContainerIds = append(status.ContainerIds, id)
 		}
 		if token != "" {
-			if status.ContainerLeases == nil {
-				status.ContainerLeases = map[string]string{}
-			}
-			status.ContainerLeases[id] = token
+			status.Reservations[token] = id
 		}
 		data.HCUsStatus[idx] = status
 	}
@@ -943,11 +955,24 @@ func (t *hcu_tracker_t) release(id, token string) error {
 		return err
 	}
 	for idx, status := range data.HCUsStatus {
-		if status.ContainerLeases[id] != token {
-			continue
+		status = normalizedStatus(status)
+		legacy := legacyOwners(status)
+		if token == "" {
+			legacy = slices.DeleteFunc(legacy, func(v string) bool { return v == id })
+		} else if status.Reservations[token] == id {
+			delete(status.Reservations, token)
 		}
-		status.ContainerIds = slices.DeleteFunc(status.ContainerIds, func(v string) bool { return v == id })
-		delete(status.ContainerLeases, id)
+		status.ContainerIds = legacy
+		tokens := make([]string, 0, len(status.Reservations))
+		for tok := range status.Reservations {
+			tokens = append(tokens, tok)
+		}
+		slices.Sort(tokens)
+		for _, tok := range tokens {
+			if owner := status.Reservations[tok]; !slices.Contains(status.ContainerIds, owner) {
+				status.ContainerIds = append(status.ContainerIds, owner)
+			}
+		}
 		data.HCUsStatus[idx] = status
 	}
 	return t.writeHCUTrackerFile(data)
@@ -972,4 +997,39 @@ func trackerBootID() string {
 		return ""
 	}
 	return strings.TrimSpace(string(data))
+}
+
+// Tokens identify reservation incarnations; container IDs are only display
+// metadata. Two OCI roots may contain the same container ID concurrently.
+func normalizedStatus(status hcu_status_t) hcu_status_t {
+	owners := make(map[string]string, len(status.Reservations)+len(status.ContainerLeases))
+	for token, id := range status.Reservations {
+		owners[token] = id
+	}
+	for id, token := range status.ContainerLeases {
+		owners[token] = id
+	}
+	status.Reservations = owners
+	status.ContainerLeases = nil
+	return status
+}
+func legacyOwners(status hcu_status_t) []string {
+	var result []string
+	for _, id := range status.ContainerIds {
+		tokenized := false
+		for _, owner := range status.Reservations {
+			if owner == id {
+				tokenized = true
+				break
+			}
+		}
+		if !tokenized && !slices.Contains(result, id) {
+			result = append(result, id)
+		}
+	}
+	return result
+}
+func reservationCount(status hcu_status_t) int {
+	status = normalizedStatus(status)
+	return len(status.Reservations) + len(legacyOwners(status))
 }
