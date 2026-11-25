@@ -34,11 +34,20 @@ func OccupiedBusIDs() (map[string]bool, error) {
 		if !ok {
 			return nil, fmt.Errorf("missing identity for occupied HCU %d", idx)
 		}
-		bus, err := devices.BusForDRM(info.DrmDevices)
-		if err != nil {
-			return nil, err
+		bus := data.Buses[idx]
+		if bus == "" {
+			var err error
+			bus, err = devices.BusForDRM(info.DrmDevices)
+			if err != nil {
+				return nil, err
+			}
 		}
 		occupied[bus] = true
+	}
+	for bus, status := range data.Detached {
+		if reservationCount(status) > 0 {
+			occupied[bus] = true
+		}
 	}
 	return occupied, nil
 }
