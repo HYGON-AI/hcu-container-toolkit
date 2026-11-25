@@ -9,15 +9,13 @@ import (
 	"fmt"
 	"hcu-container-toolkit/internal/config"
 	"hcu-container-toolkit/internal/config/image"
+	"hcu-container-toolkit/internal/devices"
 	"hcu-container-toolkit/internal/discover"
-	hcuTracker "hcu-container-toolkit/internal/hcu-tracker"
 	"hcu-container-toolkit/internal/logger"
 	"hcu-container-toolkit/internal/lookup"
 	"hcu-container-toolkit/internal/lookup/root"
 	"hcu-container-toolkit/internal/oci"
-	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 )
 
@@ -25,21 +23,6 @@ import (
 // The value of the HCU_DRIVER_CAPABILITIES environment variable is checked to determine if this modification should be made.
 func NewGraphicsModifier(logger logger.Interface, cfg *config.Config, containerImage image.DTK, driver *root.Driver, isMount bool) (oci.SpecModifier, error) {
 	hcuCDIHookPath := cfg.HCUCTKConfig.Path
-	value := containerImage.Getenv(image.EnvVarHCUVisibleDevices)
-	if len(value) == 0 {
-		value = containerImage.Getenv(image.EnvVarNvidiaVisibleDevices)
-	}
-
-	if len(value) > 0 {
-		hcuTracker, err := hcuTracker.New()
-		if err == nil {
-			_, err = hcuTracker.ReserveHCUs(value, containerImage.ContainerId)
-			logger.Infof("ReserveHCUs %s", value)
-			if err != nil {
-				return nil, fmt.Errorf("failed to reserve HCUs: %v", err)
-			}
-		}
-	}
 
 	comDiscoverer, err := discover.NewCommonHCUDiscoverer(
 		logger,
@@ -132,27 +115,7 @@ func NewGraphicsModifier(logger logger.Interface, cfg *config.Config, containerI
 }
 
 // getDevicesFromDriver query all HCU devices bus id
-func getDevicesFromDriver() ([]string, error) {
-	var devices []string
-
-	matches, err := filepath.Glob("/sys/module/hy*cu/drivers/pci:hy*cu/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*")
-	if err != nil {
-		return devices, fmt.Errorf("failed to find devices bus id: %v", err)
-	}
-	if len(matches) == 0 {
-		m, err := filepath.Glob("/sys/module/hy*cu/drivers/pci:amdgpu/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*")
-		if err != nil {
-			return devices, fmt.Errorf("failed to find devices bus id: %v", err)
-		}
-		matches = append(matches, m...)
-	}
-
-	for _, path := range sort.StringSlice(matches) {
-		devices = append(devices, filepath.Base(path))
-	}
-
-	return devices, nil
-}
+func getDevicesFromDriver() ([]string, error) { return devices.BusIDs() }
 
 func checkRequestDevices(logger logger.Interface, devices image.VisibleDevices, busIds []string) error {
 	for _, device := range devices.List() {

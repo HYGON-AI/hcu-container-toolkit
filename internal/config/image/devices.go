@@ -21,14 +21,13 @@ var _ VisibleDevices = (*devices)(nil)
 
 // NewVisibleDevices creates a VisibleDevices based on the value of the specified envvar.
 func NewVisibleDevices(envvars ...string) VisibleDevices {
-	for _, envvar := range envvars {
-		if envvar == "all" {
+	if len(envvars) == 1 {
+		switch strings.ToLower(strings.TrimSpace(envvars[0])) {
+		case "all":
 			return all{}
-		}
-		if envvar == "none" {
+		case "none":
 			return none{}
-		}
-		if envvar == "" || envvar == "void" {
+		case "", "void":
 			return void{}
 		}
 	}
@@ -80,8 +79,10 @@ func newDevices(idOrCommaSeparated ...string) devices {
 	i := 0
 	for _, commaSeparated := range idOrCommaSeparated {
 		for _, id := range strings.Split(commaSeparated, ",") {
-			lookup[id] = i
-			i++
+			if _, ok := lookup[id]; !ok {
+				lookup[id] = i
+				i++
+			}
 		}
 	}
 

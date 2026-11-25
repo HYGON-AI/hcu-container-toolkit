@@ -7,6 +7,7 @@ package release
 
 import (
 	"fmt"
+	"hcu-container-toolkit/internal/admission"
 	hcuTracker "hcu-container-toolkit/internal/hcu-tracker"
 	"os/user"
 
@@ -69,7 +70,18 @@ func performAction(c *cli.Context) error {
 		return fmt.Errorf("Failed to create HCU tracker, Error: %v", err)
 	}
 
-	err = hcuTracker.ReleaseHCUs(c.Args().Get(0))
+	if c.Args().Len() > 2 {
+		return fmt.Errorf("release expects container ID and optional lease token")
+	}
+	err = admission.Default().WithLock(func(tx *admission.Transaction) error {
+		if c.Args().Len() == 1 {
+			return hcuTracker.ReleaseHCUs(c.Args().Get(0))
+		}
+		if err := hcuTracker.ReleaseReservation(c.Args().Get(0), c.Args().Get(1)); err != nil {
+			return err
+		}
+		return tx.Release(c.Args().Get(0), c.Args().Get(1))
+	})
 	if err != nil {
 		return fmt.Errorf("Failed to release HCUs, Error: %v", err)
 	}

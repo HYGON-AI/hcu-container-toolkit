@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"hcu-container-toolkit/internal/admission"
 	"hcu-container-toolkit/internal/logger"
 )
 
@@ -53,16 +54,17 @@ type Allocation struct {
 // Manager orchestrates dynamic vHCU create / release / GC. All mutating
 // operations run under the global state-store lock.
 type Manager struct {
-	logger       logger.Interface
-	backend      Backend
-	allocator    *Allocator
-	states       *StateStore
-	confDir      string
-	destroyRetry int
-	retryDelay   time.Duration
-	gcGrace      time.Duration
-	bootID       func() (string, error)
-	creator      func() (int, string, error)
+	logger         logger.Interface
+	backend        Backend
+	allocator      *Allocator
+	states         *StateStore
+	confDir        string
+	destroyRetry   int
+	retryDelay     time.Duration
+	gcGrace        time.Duration
+	bootID         func() (string, error)
+	creator        func() (int, string, error)
+	admissionStore *admission.Store
 }
 
 // NewManager creates a Manager with the given backend.
@@ -110,7 +112,7 @@ func (m *Manager) Backend() Backend {
 // still alive reuses it without creating a second one.
 func (m *Manager) Allocate(containerID string, req *Request) (*Allocation, error) {
 	var alloc *Allocation
-	err := m.states.WithLock(func() error {
+	err := m.withLock(func() error {
 		var err error
 		alloc, err = m.allocateLocked(containerID, req)
 		return err
@@ -119,6 +121,23 @@ func (m *Manager) Allocate(containerID string, req *Request) (*Allocation, error
 		return nil, err
 	}
 	return alloc, nil
+}
+
+// AllocateInTransaction is used by the runtime's whole create transaction.
+// FullCard is reserved by the caller before it releases the admission lock.
+func (m *Manager) AllocateInTransaction(tx *admission.Transaction, id string, req *Request) (*Allocation, error) {
+	if !tx.Valid() || (m.admissionStore != nil && !tx.BelongsTo(m.admissionStore)) {
+		return nil, fmt.Errorf("allocation requires an active admission transaction")
+	}
+	var result *Allocation
+	err := m.states.WithLock(func() error { var err error; result, err = m.allocateLocked(id, req); return err })
+	return result, err
+}
+func (m *Manager) withLock(fn func() error) error {
+	if m.admissionStore == nil {
+		return m.states.WithLock(fn)
+	}
+	return m.admissionStore.WithLock(func(_ *admission.Transaction) error { return m.states.WithLock(fn) })
 }
 
 func (m *Manager) allocateLocked(containerID string, req *Request) (*Allocation, error) {
@@ -132,7 +151,30 @@ func (m *Manager) allocateLocked(containerID string, req *Request) (*Allocation,
 	if err != nil {
 		return nil, err
 	}
+	if st == nil && m.admissionStore != nil {
+		if alloc, err := m.reuseWholeCardLease(containerID, req); err != nil || alloc != nil {
+			return alloc, err
+		}
+	}
 	if st != nil {
+		if m.admissionStore != nil {
+			views, err := m.allocator.Views()
+			if err != nil {
+				return nil, err
+			}
+			found := false
+			for _, v := range views {
+				if v.Dev.Index == st.DeviceIndex {
+					found = true
+					if v.Excluded {
+						return nil, fmt.Errorf("cannot reuse vHCU: %s", v.ExcludedReason)
+					}
+				}
+			}
+			if !found {
+				return nil, fmt.Errorf("vHCU parent device disappeared")
+			}
+		}
 		if st.Cores != req.Cores || st.MemMiB != req.MemMiB || (req.Device != "" && req.Device != strconv.Itoa(st.DeviceIndex)) {
 			return nil, fmt.Errorf("container %s already owns a different vHCU allocation", containerID)
 		}
@@ -242,6 +284,48 @@ func (m *Manager) allocateLocked(containerID string, req *Request) (*Allocation,
 	return allocationFromState(st, false), nil
 }
 
+// An idempotent FullCard replay must ignore its own whole-card occupancy,
+// while continuing to validate the driver inventory and exact requested scope.
+func (m *Manager) reuseWholeCardLease(id string, req *Request) (*Allocation, error) {
+	leases, err := m.admissionStore.Leases()
+	if err != nil {
+		return nil, err
+	}
+	for _, l := range leases {
+		if l.ContainerID != id || !slices.Equal(l.RuntimeCommand, req.RuntimeCommand) {
+			continue
+		}
+		if len(l.BusIDs) != 1 {
+			return nil, fmt.Errorf("dynamic request conflicts with existing multi-card lease")
+		}
+		physical, err := m.backend.PhysicalDevices()
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range physical {
+			if p.BusID != l.BusIDs[0] {
+				continue
+			}
+			if req.Device != "" && req.Device != strconv.Itoa(p.Index) {
+				return nil, fmt.Errorf("dynamic request changed leased device")
+			}
+			if req.Cores != 100 || req.MemMiB != p.MemoryMiB {
+				return nil, fmt.Errorf("dynamic request conflicts with existing whole-card lease")
+			}
+			rows, err := m.backend.ListVDevices(p.Index)
+			if err != nil {
+				return nil, err
+			}
+			if len(rows) > 0 {
+				return nil, fmt.Errorf("leased physical device now has vHCUs")
+			}
+			return &Allocation{ContainerID: id, DeviceIndex: p.Index, VdevIndex: Unset, PciBusID: p.BusID, Cores: req.Cores, MemMiB: req.MemMiB, ComputeUnits: p.ComputeUnits, FullCard: true, Reused: true}, nil
+		}
+		return nil, fmt.Errorf("cannot identify leased physical device")
+	}
+	return nil, nil
+}
+
 func allocationFromState(st *State, reused bool) *Allocation {
 	return &Allocation{ContainerID: st.ContainerID, AllocationID: st.AllocationID, DeviceIndex: st.DeviceIndex, VdevIndex: st.VdevIndex, PciBusID: st.PciBusID, Cores: st.Cores, MemMiB: st.MemMiB, ComputeUnits: st.ComputeUnits, Reused: reused}
 }
@@ -289,21 +373,29 @@ func (m *Manager) keepPending(st *State, cause error) error {
 // ReleaseAllocation only rolls back the allocation created by this attempt.
 // Reused instances and subsequent allocations with the same container ID are
 // unaffected by a failed create or a delayed poststop hook.
+func (m *Manager) ReleaseAllocationInTransaction(tx *admission.Transaction, id, token string) error {
+	if !tx.Valid() || (m.admissionStore != nil && !tx.BelongsTo(m.admissionStore)) {
+		return fmt.Errorf("release requires an active admission transaction")
+	}
+	return m.states.WithLock(func() error { return m.releaseAllocationLocked(id, token) })
+}
+func (m *Manager) releaseAllocationLocked(id, token string) error {
+	st, err := m.states.Load(id)
+	if err != nil || st == nil {
+		return err
+	}
+	if token == "" || st.AllocationID != token {
+		return fmt.Errorf("allocation token mismatch for container %s; preserving vHCU", id)
+	}
+	return m.releaseState(st)
+}
+
 func (m *Manager) ReleaseAllocation(containerID, allocationID string) error {
-	return m.states.WithLock(func() error {
-		st, err := m.states.Load(containerID)
-		if err != nil || st == nil {
-			return err
-		}
-		if allocationID == "" || st.AllocationID != allocationID {
-			return fmt.Errorf("allocation token mismatch for container %s; preserving vHCU", containerID)
-		}
-		return m.releaseState(st)
-	})
+	return m.withLock(func() error { return m.releaseAllocationLocked(containerID, allocationID) })
 }
 
 func (m *Manager) Release(containerID string) error {
-	return m.states.WithLock(func() error { return m.releaseLocked(containerID) })
+	return m.withLock(func() error { return m.releaseLocked(containerID) })
 }
 
 func (m *Manager) releaseLocked(containerID string) error {
@@ -531,7 +623,7 @@ type ContainerProbe func(*State) (ContainerStatus, error)
 // covers the gap between Toolkit allocation and the OCI runtime's create.
 func (m *Manager) GC(probe ContainerProbe) (*GCResult, error) {
 	result := &GCResult{}
-	err := m.states.WithLock(func() error {
+	err := m.withLock(func() error {
 		states, err := m.states.List()
 		if err != nil {
 			return err

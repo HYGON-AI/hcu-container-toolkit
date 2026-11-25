@@ -468,9 +468,9 @@ func toMiB(value, unit string) int {
 // scan and ordering as the whole-card mount path (internal/modifier). The
 // `--show-device-info` output does not carry the BDF. When the sysfs list
 // size disagrees with the driver-reported device count the mapping is
-// ambiguous, so BusIDs are left empty rather than guessed (they are used for
-// display only; mounting derives the parent
-// BDF from /etc/vdev/vdev<N>.conf).
+// ambiguous, so BusIDs are left empty and admission rejects the unknown
+// identity. The fallback retains the driver's existing sorted-enumeration
+// convention; static vHCU mounting also verifies its configuration parent.
 func fillBusIDs(devices []PhysicalDevice) {
 	needsFill := false
 	for _, d := range devices {

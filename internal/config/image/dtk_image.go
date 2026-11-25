@@ -8,10 +8,10 @@ package image
 import (
 	"bufio"
 	"fmt"
-	"hcu-container-toolkit/internal/hyhcu"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -23,9 +23,10 @@ import (
 // a map of environment variable to values that can be used to perform lookups
 // such as requirements.
 type DTK struct {
-	env         map[string]string
-	mounts      []specs.Mount
-	ContainerId string
+	env              map[string]string
+	mounts           []specs.Mount
+	ContainerId      string
+	ReservationToken string
 }
 
 // NewDTKImageFromSpec creates a DTK image from the input OCI runtime spec.
@@ -74,19 +75,6 @@ func Contains[T comparable](slice []T, val T) bool {
 
 // DevicesFromEnvvars returns the devices requested by the image through environment variables
 func (i DTK) DevicesFromEnvvars(envVars ...string) VisibleDevices {
-	isHexString := func(s string) bool {
-		if len(s) == 0 {
-			return false
-		}
-		for _, c := range s {
-			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-				return false
-			}
-		}
-		return true
-	}
-
-	// We concantenate all the devices from the specified env.
 	var isSet bool
 	var devices []string
 	requested := make(map[string]bool)
@@ -95,7 +83,7 @@ func (i DTK) DevicesFromEnvvars(envVars ...string) VisibleDevices {
 			isSet = true
 			for _, d := range strings.Split(devs, ",") {
 				trimmed := strings.TrimSpace(d)
-				if len(trimmed) == 0 || requested[trimmed] {
+				if trimmed == "" || requested[trimmed] {
 					continue
 				}
 				devices = append(devices, trimmed)
@@ -103,34 +91,26 @@ func (i DTK) DevicesFromEnvvars(envVars ...string) VisibleDevices {
 			}
 		}
 	}
-
-	uuidToHCUIdMap, err := hyhcu.GetUniqueIdToDeviceIndexMap()
-	if err != nil {
-		uuidToHCUIdMap = make(map[string][]int)
-	}
-	for key, value := range i.env {
+	// Resolve resource selectors with the same catalog as explicit selectors.
+	var resourceKeys []string
+	for key := range i.env {
 		if strings.HasPrefix(key, "DOCKER_RESOURCE_") {
-			for _, c := range strings.Split(value, ",") {
-				if strings.HasPrefix(c, "0x") || strings.HasPrefix(c, "0X") ||
-					(len(c) > 8 && isHexString(c)) {
-					uuid := strings.ToLower(c)
-					if !strings.HasPrefix(uuid, "0x") {
-						uuid = "0x" + uuid
-					}
-					if hcuId, exists := uuidToHCUIdMap[uuid]; exists {
-						if !Contains(devices, strconv.Itoa(hcuId[0])) {
-							devices = append(devices, strconv.Itoa(hcuId[0]))
-						}
-					} else {
-						uuid = strings.TrimPrefix(uuid, "0x")
-						if hcuId, exists := uuidToHCUIdMap[uuid]; exists {
-							devices = append(devices, strconv.Itoa(hcuId[0]))
-						}
-					}
-				}
-			}
-			break
+			resourceKeys = append(resourceKeys, key)
 		}
+	}
+	sort.Strings(resourceKeys)
+	for _, key := range resourceKeys {
+		for _, d := range strings.Split(i.env[key], ",") {
+			d = strings.TrimSpace(d)
+			if d != "" && !requested[d] {
+				devices = append(devices, d)
+				requested[d] = true
+			}
+		}
+	}
+	// A virtual request must not inherit a legacy image's implicit whole-card all.
+	if i.Getenv(EnvVarVHCUVisibleDevices) != "" || i.Getenv(EnvVarMIGVisibleDevices) != "" || i.Getenv(EnvVarVHCUMem) != "" || i.Getenv(EnvVarVHCUCores) != "" {
+		isSet = true
 	}
 
 	// Environment variable unset with legacy image: default to "all".
@@ -139,7 +119,7 @@ func (i DTK) DevicesFromEnvvars(envVars ...string) VisibleDevices {
 	}
 
 	// Environment variable unset or empty or "void": return nil
-	if len(devices) == 0 || requested["void"] {
+	if len(devices) == 0 {
 		return NewVisibleDevices("void")
 	}
 
@@ -363,4 +343,76 @@ func (i DTK) MIGFromEnvVar(envVar string) []string {
 
 func (i DTK) MIGVisibleDevicesFromEnvVar() []string {
 	return i.MIGFromEnvVar(EnvVarMIGVisibleDevices)
+}
+
+// WithWholeDevices returns a mounting view of the already resolved whole-card
+// request. Admission and graphics consume the same BDFs, including implicit all.
+func (i DTK) WithWholeDevices(busIDs []string, token string) DTK {
+	env := make(map[string]string, len(i.env)+1)
+	for k, v := range i.env {
+		if k != EnvVarNvidiaVisibleDevices && !strings.HasPrefix(k, "DOCKER_RESOURCE_") {
+			env[k] = v
+		}
+	}
+	env[EnvVarHCUVisibleDevices] = "void"
+	if len(busIDs) > 0 {
+		env[EnvVarHCUVisibleDevices] = strings.Join(busIDs, ",")
+	}
+	i.env = env
+	i.ReservationToken = token
+	return i
+}
+
+type VirtualDevice struct {
+	Index int
+	BusID string
+}
+
+// ResolveVHCUDevices validates every requested configuration rather than
+// silently dropping missing or malformed files and mounting a partial request.
+func (i DTK) ResolveVHCUDevices() ([]VirtualDevice, error) {
+	value := strings.TrimSpace(i.Getenv(EnvVarVHCUVisibleDevices))
+	if value == "" {
+		return nil, nil
+	}
+	var result []VirtualDevice
+	seen := map[int]bool{}
+	for _, raw := range strings.Split(value, ",") {
+		raw = strings.TrimSpace(raw)
+		idx, err := strconv.Atoi(raw)
+		if err != nil || idx < 0 {
+			return nil, fmt.Errorf("invalid vHCU index %q", raw)
+		}
+		if seen[idx] {
+			continue
+		}
+		seen[idx] = true
+		path := fmt.Sprintf("/etc/vdev/vdev%d.conf", idx)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read vHCU configuration: %w", err)
+		}
+		matches := regexp.MustCompile("PciBusId:\\s*([0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\\.[0-9a-fA-F])").FindAllStringSubmatch(string(data), -1)
+		if len(matches) != 1 {
+			return nil, fmt.Errorf("vHCU %d has missing or ambiguous parent PCI identity", idx)
+		}
+		result = append(result, VirtualDevice{Index: idx, BusID: strings.ToLower(matches[0][1])})
+	}
+	return result, nil
+}
+
+func (i DTK) WithVirtualDevices(virtual []VirtualDevice) DTK {
+	env := make(map[string]string, len(i.env))
+	for k, v := range i.env {
+		env[k] = v
+	}
+	var ids []string
+	for _, v := range virtual {
+		ids = append(ids, strconv.Itoa(v.Index))
+	}
+	if len(ids) > 0 {
+		env[EnvVarVHCUVisibleDevices] = strings.Join(ids, ",")
+	}
+	i.env = env
+	return i
 }
