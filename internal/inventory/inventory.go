@@ -26,7 +26,12 @@ import (
 type Virtual struct {
 	Index   int
 	Source  string
-	Tenants []admission.Lease
+	Tenants []Tenant
+}
+type Tenant struct {
+	admission.Lease
+	Status string
+	Reason string
 }
 type Card struct {
 	BusID       string
@@ -119,13 +124,6 @@ func build(policy hcuTracker.Snapshot, leases []admission.Lease, states []*vhcu.
 	for _, st := range states {
 		bus := st.PciBusID
 		if bus == "" {
-			for _, p := range physical {
-				if p.Index == st.DeviceIndex {
-					bus = p.BusID
-				}
-			}
-		}
-		if bus == "" {
 			result.Issues = append(result.Issues, fmt.Errorf("unknown parent for allocation %s", st.ContainerID))
 		}
 		c := cardFor(bus)
@@ -162,7 +160,9 @@ func build(policy hcuTracker.Snapshot, leases []admission.Lease, states []*vhcu.
 					if virtual[v.Index] == nil {
 						virtual[v.Index] = &Virtual{Index: v.Index, Source: "absent-or-unknown"}
 					}
-					virtual[v.Index].Tenants = append(virtual[v.Index].Tenants, l)
+					present := slices.ContainsFunc(rows[bus], func(row vhcu.VDeviceInfo) bool { return row.Index == v.Index })
+					status, reason := virtualAccessStatus(l, v, states, identities[v.Index], present)
+					virtual[v.Index].Tenants = append(virtual[v.Index].Tenants, Tenant{Lease: l, Status: status, Reason: reason})
 				}
 			}
 		}
@@ -192,6 +192,43 @@ func build(policy hcuTracker.Snapshot, leases []admission.Lease, states []*vhcu.
 	}
 	slices.SortFunc(result.Cards, func(a, b Card) int { return strings.Compare(a.BusID, b.BusID) })
 	return result
+}
+
+// These are advisory diagnostics for existing leases, never authorization or
+// revocation. Missing evidence must not be reported as a valid dynamic owner.
+func virtualAccessStatus(lease admission.Lease, v admission.VirtualDevice, states []*vhcu.State, identity string, present bool) (string, string) {
+	var owner *vhcu.State
+	for _, st := range states {
+		if st.VdevIndex != v.Index && !slices.Contains(st.Candidates, v.Index) {
+			if st.VdevIndex == vhcu.Unset && (st.PciBusID == "" || st.PciBusID == v.BusID) {
+				return "unverified", "unresolved dynamic allocation requires reconciliation"
+			}
+			continue
+		}
+		if owner != nil {
+			return "unverified", "conflicting dynamic ownership records"
+		}
+		owner = st
+	}
+	if !present || identity == "" || v.Identity == "" || identity != v.Identity {
+		return "unverified", "driver instance or access configuration identity is absent or changed"
+	}
+	if owner == nil {
+		return "shared", "external static instance"
+	}
+	if owner.VdevIndex != v.Index || owner.PciBusID != v.BusID || owner.Identity == "" || owner.Identity != identity {
+		return "unverified", "dynamic ownership identity is unknown or changed"
+	}
+	if owner.Phase != vhcu.PhaseActive {
+		return "blocked", "dynamic allocation is " + owner.Phase
+	}
+	if len(owner.RuntimeCommand) == 0 || len(lease.RuntimeCommand) == 0 {
+		return "unverified", "OCI runtime scope is unknown"
+	}
+	if owner.ContainerID != lease.ContainerID || !slices.Equal(owner.RuntimeCommand, lease.RuntimeCommand) {
+		return "unauthorized-tenant", "access tenant differs from the scoped dynamic owner"
+	}
+	return "authorized", "active dynamic owner"
 }
 
 func (s Snapshot) Print(w io.Writer) error {
@@ -238,9 +275,9 @@ func (s Snapshot) Print(w io.Writer) error {
 		}
 		for _, v := range c.Virtual {
 			fmt.Fprintf(w, "  vdev=%d source=%s tenants=%d\n", v.Index, v.Source, len(v.Tenants))
-			slices.SortFunc(v.Tenants, func(a, b admission.Lease) int { return strings.Compare(a.Token, b.Token) })
+			slices.SortFunc(v.Tenants, func(a, b Tenant) int { return strings.Compare(a.Token, b.Token) })
 			for _, l := range v.Tenants {
-				fmt.Fprintf(w, "    access owner=%s scope=%q token=%s\n", l.ContainerID, l.RuntimeCommand, l.Token)
+				fmt.Fprintf(w, "    access owner=%s scope=%q token=%s status=%s reason=%q\n", l.ContainerID, l.RuntimeCommand, l.Token, l.Status, l.Reason)
 			}
 		}
 	}
