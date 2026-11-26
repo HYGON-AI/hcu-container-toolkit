@@ -107,8 +107,11 @@ func TestVirtualOwnershipAdmission(t *testing.T) {
 		{name: "unassigned creating parent", id: "borrower", scope: scope, mutate: func(st *vhcu.State) {
 			st.Phase, st.VdevIndex = vhcu.PhaseCreating, vhcu.Unset
 		}, wantErr: true},
-		{name: "unassigned parent recovered from driver index", id: "borrower", scope: scope, mutate: func(st *vhcu.State) {
+		{name: "unassigned parent without stable identity", id: "borrower", scope: scope, mutate: func(st *vhcu.State) {
 			st.Phase, st.VdevIndex, st.PciBusID = vhcu.PhasePending, vhcu.Unset, ""
+		}, wantErr: true},
+		{name: "unassigned legacy parent cannot trust reordered driver index", id: "borrower", scope: scope, mutate: func(st *vhcu.State) {
+			st.Phase, st.VdevIndex, st.DeviceIndex, st.PciBusID = vhcu.PhasePending, vhcu.Unset, 9, ""
 		}, wantErr: true},
 		{name: "unassigned unknown parent", id: "borrower", scope: scope, mutate: func(st *vhcu.State) {
 			st.Phase, st.VdevIndex, st.DeviceIndex, st.PciBusID = vhcu.PhasePending, vhcu.Unset, 99, ""

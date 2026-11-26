@@ -182,7 +182,7 @@ func checkAdmissionInventory(id string, scope []string, whole []devices.Card, vi
 			}
 		}
 		for _, st := range states {
-			bus := allocationBusID(st, physical)
+			bus := st.PciBusID
 			if bus == "" {
 				return fmt.Errorf("cannot identify parent of pending virtual allocation %s", st.ContainerID)
 			}
@@ -201,7 +201,7 @@ func checkAdmissionInventory(id string, scope []string, whole []devices.Card, vi
 		if admission.Occupied(leases, v.BusID) || occupied[v.BusID] {
 			return fmt.Errorf("physical card %s has a whole-card reservation", v.BusID)
 		}
-		if err := checkVirtualOwnership(id, scope, v, states, physical); err != nil {
+		if err := checkVirtualOwnership(id, scope, v, states); err != nil {
 			return err
 		}
 		rows, err := query(v.BusID)
@@ -217,7 +217,7 @@ func checkAdmissionInventory(id string, scope []string, whole []devices.Card, vi
 
 // A dynamic allocation grants access only to its scoped owner. An unmatched
 // instance remains shareable only when no unresolved allocation can own it.
-func checkVirtualOwnership(id string, scope []string, v image.VirtualDevice, states []*vhcu.State, physical []vhcu.PhysicalDevice) error {
+func checkVirtualOwnership(id string, scope []string, v image.VirtualDevice, states []*vhcu.State) error {
 	var owner *vhcu.State
 	for _, st := range states {
 		candidate := slices.Contains(st.Candidates, v.Index)
@@ -226,7 +226,9 @@ func checkVirtualOwnership(id string, scope []string, v image.VirtualDevice, sta
 				// Failed creates may leave VdevIndex unset, even when the driver
 				// created an instance. Never classify it as an external vHCU just
 				// because its index could not be committed to the state file.
-				bus := allocationBusID(st, physical)
+				// A legacy driver index cannot narrow this guard: enumeration
+				// may have changed since the allocation was recorded.
+				bus := st.PciBusID
 				if bus == "" || bus == v.BusID {
 					return fmt.Errorf("cannot mount vHCU %d: unresolved dynamic allocation %s (%s) requires reconciliation", v.Index, st.ContainerID, st.Phase)
 				}
@@ -248,18 +250,6 @@ func checkVirtualOwnership(id string, scope []string, v image.VirtualDevice, sta
 		owner = st
 	}
 	return nil
-}
-
-func allocationBusID(st *vhcu.State, physical []vhcu.PhysicalDevice) string {
-	if st.PciBusID != "" {
-		return st.PciBusID
-	}
-	for _, p := range physical {
-		if p.Index == st.DeviceIndex {
-			return p.BusID
-		}
-	}
-	return ""
 }
 
 func hasWholeRequest(selectors []string) bool {
