@@ -61,7 +61,7 @@ func prepareAdmission(cfg *config.Config, img image.DTK, tx *admission.Transacti
 	if err != nil {
 		return img, nil, err
 	}
-	if err := checkAdmissionInventory(whole, virtual, backend, physical, states, leases, occupied); err != nil {
+	if err := checkAdmissionInventory(img.ContainerId, scope, whole, virtual, backend, physical, states, leases, occupied); err != nil {
 		return img, nil, err
 	}
 	var buses, ids []string
@@ -132,7 +132,7 @@ func reserveDeviceAccess(store *admission.Store, tx *admission.Transaction, trac
 
 // checkAdmissionInventory is shared by real admission and deterministic tests.
 // The caller holds admission for this complete inventory/check/commit sequence.
-func checkAdmissionInventory(whole []devices.Card, virtual []image.VirtualDevice, backend vhcu.Backend, physical []vhcu.PhysicalDevice, states []*vhcu.State, leases []admission.Lease, occupied map[string]bool) error {
+func checkAdmissionInventory(id string, scope []string, whole []devices.Card, virtual []image.VirtualDevice, backend vhcu.Backend, physical []vhcu.PhysicalDevice, states []*vhcu.State, leases []admission.Lease, occupied map[string]bool) error {
 	byBus := map[string]int{}
 	for _, p := range physical {
 		if p.BusID == "" {
@@ -182,14 +182,7 @@ func checkAdmissionInventory(whole []devices.Card, virtual []image.VirtualDevice
 			}
 		}
 		for _, st := range states {
-			bus := st.PciBusID
-			if bus == "" {
-				for _, p := range physical {
-					if p.Index == st.DeviceIndex {
-						bus = p.BusID
-					}
-				}
-			}
+			bus := allocationBusID(st, physical)
 			if bus == "" {
 				return fmt.Errorf("cannot identify parent of pending virtual allocation %s", st.ContainerID)
 			}
@@ -208,6 +201,9 @@ func checkAdmissionInventory(whole []devices.Card, virtual []image.VirtualDevice
 		if admission.Occupied(leases, v.BusID) || occupied[v.BusID] {
 			return fmt.Errorf("physical card %s has a whole-card reservation", v.BusID)
 		}
+		if err := checkVirtualOwnership(id, scope, v, states, physical); err != nil {
+			return err
+		}
 		rows, err := query(v.BusID)
 		if err != nil {
 			return err
@@ -217,6 +213,53 @@ func checkAdmissionInventory(whole []devices.Card, virtual []image.VirtualDevice
 		}
 	}
 	return nil
+}
+
+// A dynamic allocation grants access only to its scoped owner. An unmatched
+// instance remains shareable only when no unresolved allocation can own it.
+func checkVirtualOwnership(id string, scope []string, v image.VirtualDevice, states []*vhcu.State, physical []vhcu.PhysicalDevice) error {
+	var owner *vhcu.State
+	for _, st := range states {
+		candidate := slices.Contains(st.Candidates, v.Index)
+		if st.VdevIndex != v.Index && !candidate {
+			if st.VdevIndex == vhcu.Unset {
+				// Failed creates may leave VdevIndex unset, even when the driver
+				// created an instance. Never classify it as an external vHCU just
+				// because its index could not be committed to the state file.
+				bus := allocationBusID(st, physical)
+				if bus == "" || bus == v.BusID {
+					return fmt.Errorf("cannot mount vHCU %d: unresolved dynamic allocation %s (%s) requires reconciliation", v.Index, st.ContainerID, st.Phase)
+				}
+			}
+			continue
+		}
+		if owner != nil {
+			return fmt.Errorf("vHCU %d has conflicting dynamic ownership records", v.Index)
+		}
+		if st.VdevIndex != v.Index || st.Phase != vhcu.PhaseActive {
+			return fmt.Errorf("cannot mount vHCU %d: dynamic allocation %s is %s, not active", v.Index, st.ContainerID, st.Phase)
+		}
+		if st.PciBusID != v.BusID || st.Identity == "" || st.Identity != v.Identity {
+			return fmt.Errorf("cannot mount vHCU %d: dynamic allocation identity changed or is unknown", v.Index)
+		}
+		if id == "" || st.ContainerID != id || len(scope) == 0 || !slices.Equal(st.RuntimeCommand, scope) {
+			return fmt.Errorf("vHCU %d is dynamically owned by container %s; access requires the same container and OCI runtime scope", v.Index, st.ContainerID)
+		}
+		owner = st
+	}
+	return nil
+}
+
+func allocationBusID(st *vhcu.State, physical []vhcu.PhysicalDevice) string {
+	if st.PciBusID != "" {
+		return st.PciBusID
+	}
+	for _, p := range physical {
+		if p.Index == st.DeviceIndex {
+			return p.BusID
+		}
+	}
+	return ""
 }
 
 func hasWholeRequest(selectors []string) bool {

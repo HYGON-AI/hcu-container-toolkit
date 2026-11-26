@@ -153,7 +153,8 @@ func (tx *Transaction) Acquire(id string, runtime []string, buses []string) (*Le
 }
 
 // AcquireDevices records whole-card and virtual access in one owner lease.
-// Virtual access uses configuration identity and is shared by default.
+// The caller must check policy, driver inventory and dynamic ownership under
+// this transaction first. Static instances may have multiple access leases.
 func (tx *Transaction) AcquireDevices(id string, runtime []string, buses []string, virtual []VirtualDevice) (*Lease, bool, error) {
 	if id == "" || (len(buses) == 0 && len(virtual) == 0) || slices.Contains(buses, "") {
 		return nil, false, fmt.Errorf("empty admission owner or device set")
