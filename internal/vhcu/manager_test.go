@@ -24,6 +24,8 @@ type fakeVdev struct {
 // fakeBackend simulates the hy-smi virtual control plane. New vdev indices
 // are assigned the smallest free global index, like the real driver.
 type fakeBackend struct {
+	mu sync.Mutex
+
 	confDir             string
 	listErr             error
 	failListAfterCreate bool
@@ -52,10 +54,14 @@ func newFakeBackend(devices ...PhysicalDevice) *fakeBackend {
 }
 
 func (b *fakeBackend) PhysicalDevices() ([]PhysicalDevice, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	return b.devices, nil
 }
 
 func (b *fakeBackend) ListVDevices(dev int) ([]VDeviceInfo, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.listErr != nil {
 		return nil, b.listErr
 	}
@@ -72,6 +78,8 @@ func (b *fakeBackend) ListVDevices(dev int) ([]VDeviceInfo, error) {
 }
 
 func (b *fakeBackend) CreateVDevice(dev, cu, memMiB int) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	b.createCalls = append(b.createCalls, fmt.Sprintf("%d:%d:%d", dev, cu, memMiB))
 	if b.createHook != nil {
 		b.createHook(b, dev, cu, memMiB)
@@ -105,11 +113,15 @@ func (b *fakeBackend) minFreeIndex() int {
 }
 
 func (b *fakeBackend) StopVDevice(vdev int) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	b.stopCalls++
 	return nil
 }
 
 func (b *fakeBackend) DestroyVDevice(vdev int) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	b.destroyCalls++
 	if b.destroyFails > 0 {
 		b.destroyFails--
@@ -122,6 +134,8 @@ func (b *fakeBackend) DestroyVDevice(vdev int) error {
 }
 
 func (b *fakeBackend) Remaining(dev int) (Remaining, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	rem := Remaining{DeviceIndex: dev}
 	for _, d := range b.devices {
 		if d.Index == dev {
