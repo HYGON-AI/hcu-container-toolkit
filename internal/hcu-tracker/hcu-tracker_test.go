@@ -21,12 +21,6 @@ func testTracker(t *testing.T, enabled bool, statuses map[int]hcu_status_t) (*hc
 		readHCUTrackerFile:      func() (hcu_tracker_data_t, error) { return *data, nil },
 		writeHCUTrackerFile:     func(v hcu_tracker_data_t) error { *data = v; return nil },
 		validateHCUsInfo:        func(map[int]hyhcu.DeviceInfo) (bool, error) { return true, nil },
-		parseHCUsList: func(string) ([]int, []string, []string, error) {
-			if len(statuses) == 2 {
-				return []int{0, 1}, nil, nil, nil
-			}
-			return []int{0}, nil, nil, nil
-		},
 	}
 	return tracker, data
 }
@@ -165,12 +159,6 @@ func TestReservationTokenOwnerIsGlobalAcrossCards(t *testing.T) {
 		0: {Accessibility: SHARED_ACCESS},
 		1: {Accessibility: SHARED_ACCESS},
 	})
-	tracker.parseHCUsList = func(hcus string) ([]int, []string, []string, error) {
-		if hcus == "0" {
-			return []int{0}, nil, nil, nil
-		}
-		return []int{1}, nil, nil, nil
-	}
 	if _, err := tracker.ReserveHCUsWithToken("0", "owner-a", "shared-token"); err != nil {
 		t.Fatal(err)
 	}

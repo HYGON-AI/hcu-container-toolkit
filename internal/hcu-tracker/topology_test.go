@@ -6,7 +6,6 @@
 package hcuTracker
 
 import (
-	"fmt"
 	"hcu-container-toolkit/internal/hyhcu"
 	"slices"
 	"strings"
@@ -81,10 +80,6 @@ func TestBDFSelectionUsesPhysicalIdentity(t *testing.T) {
 		2: {Accessibility: SHARED_ACCESS},
 	})
 	data.Buses = map[int]string{0: "0000:81:00.0", 1: bus, 2: bus}
-	tracker.parseHCUsList = func(string) ([]int, []string, []string, error) {
-		t.Fatal("BDF selection used the numeric/UUID parser")
-		return nil, nil, nil, nil
-	}
 	if err := tracker.MakeHCUsExclusive(" 0000:af:00.0,0000:AF:00.0 "); err != nil {
 		t.Fatal(err)
 	}
@@ -133,12 +128,9 @@ func TestMixedBDFSelectionAndInvalidTargets(t *testing.T) {
 			})
 			data.Buses = map[int]string{0: "0000:81:00.0", 1: bus, 2: bus, 3: "0000:82:00.0"}
 			data.Detached = map[string]hcu_status_t{"0000:82:00.0": {ContainerIds: []string{"old"}}}
-			tracker.parseHCUsList = func(value string) ([]int, []string, []string, error) {
-				if value != strings.Split(tc.selection, ",")[0] {
-					return nil, nil, nil, fmt.Errorf("BDF passed to legacy selector parser: %s", value)
-				}
-				return []int{0}, nil, nil, nil
-			}
+			status := data.HCUsStatus[0]
+			status.UUID = "0xabcdef0123456789"
+			data.HCUsStatus[0] = status
 			err := tracker.MakeHCUsExclusive(tc.selection)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("unexpected policy verdict: %v", err)
@@ -166,5 +158,60 @@ func TestMixedBDFSelectionAndInvalidTargets(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestTrackerSelectorsUseSnapshot(t *testing.T) {
+	tracker, data := testTracker(t, true, map[int]hcu_status_t{
+		2: {UUID: "0xABCDEF0123456789"},
+		5: {UUID: "0x1234567890ABCDEF"},
+		6: {UUID: "0x1234567890ABCDEF"},
+	})
+	data.Buses = map[int]string{2: "0000:81:00.0", 5: "0000:82:00.0", 6: "0000:82:00.0"}
+	for _, tc := range []struct {
+		selection string
+		ids       []int
+		invalid   bool
+	}{
+		{selection: "all", ids: []int{2, 5, 6}},
+		{selection: "2,5-6", ids: []int{2, 5, 6}},
+		{selection: "abcdef0123456789,0000:82:00.0", ids: []int{2, 5, 6}},
+		{selection: "0X1234567890ABCDEF", ids: []int{5, 6}},
+		{selection: "0,2", invalid: true},
+		{selection: "2-5", invalid: true},
+		{selection: "0x9999999999999999", invalid: true},
+		{selection: "2,", invalid: true},
+		{selection: "-1", invalid: true},
+		{selection: "6-5", invalid: true},
+		{selection: "0-9223372036854775807", invalid: true},
+	} {
+		t.Run(tc.selection, func(t *testing.T) {
+			ids, bad, ranges, err := tracker.resolveHCUsList(tc.selection, *data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (len(bad)+len(ranges) > 0) != tc.invalid {
+				t.Fatalf("invalid verdict: ids=%v bad=%v ranges=%v", ids, bad, ranges)
+			}
+			if !tc.invalid && !slices.Equal(ids, tc.ids) {
+				t.Fatalf("selection did not use snapshot: got %v want %v", ids, tc.ids)
+			}
+		})
+	}
+}
+
+func TestTrackerRejectsAmbiguousUUIDWithoutPolicyChanges(t *testing.T) {
+	tracker, data := testTracker(t, true, map[int]hcu_status_t{
+		0: {UUID: "0xabcdef0123456789", Accessibility: SHARED_ACCESS},
+		1: {UUID: "0xabcdef0123456789", Accessibility: SHARED_ACCESS},
+	})
+	data.Buses = map[int]string{0: "0000:81:00.0", 1: "0000:82:00.0"}
+	if err := tracker.MakeHCUsExclusive("0xabcdef0123456789"); err == nil {
+		t.Fatal("ambiguous UUID accepted")
+	}
+	for _, status := range data.HCUsStatus {
+		if status.Accessibility != SHARED_ACCESS {
+			t.Fatal("ambiguous UUID changed policy")
+		}
 	}
 }

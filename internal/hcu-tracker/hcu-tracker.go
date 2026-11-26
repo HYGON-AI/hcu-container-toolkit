@@ -14,8 +14,6 @@ import (
 	"os"
 	"reflect"
 	"slices"
-	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -100,10 +98,6 @@ type isHCUTrackerInitializedType func() (bool, error)
 // initialize HCU Tracker
 type initializeHCUTrackerType func() error
 
-// parseHCUsListType is the type for functions that parse
-// HCU list strings and returns the valid and invalid HCU Ids
-type parseHCUsListType func(string) ([]int, []string, []string, error)
-
 // readHCUTrackerFileType is the type for functions that
 // read the HCU Tracker file and return the HCUs status
 type readHCUTrackerFileType func() (hcu_tracker_data_t, error)
@@ -125,9 +119,6 @@ type hcu_tracker_t struct {
 
 	// function to initialize HCU Tracker
 	initializeHCUTracker initializeHCUTrackerType
-
-	// function to parse HCU list strings
-	parseHCUsList parseHCUsListType
 
 	// function to read HCU Tracker file
 	readHCUTrackerFile     readHCUTrackerFileType
@@ -166,95 +157,6 @@ func acquireLock(lockFile string) (*flock.Flock, error) {
 			}
 		}
 	}
-}
-
-func parseHCUsList(hcus string) ([]int, []string, []string, error) {
-	// isHexString checks if a string contains only hexadecimal characters
-	isHexString := func(s string) bool {
-		if len(s) == 0 {
-			return false
-		}
-		for _, c := range s {
-			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-				return false
-			}
-		}
-		return true
-	}
-
-	validHCUs := []int{}
-	invalidHCUs := []string{}
-	invalidHCUsRange := []string{}
-
-	hcusInfo, err := hyhcu.GetHYHCUs()
-	if err != nil {
-		return []int{}, []string{}, []string{}, fmt.Errorf("Failed to get HCU info, Error: %v", err)
-	}
-
-	if hcus == "all" || hcus == "All" || hcus == "ALL" {
-		for i := 0; i < len(hcusInfo); i++ {
-			validHCUs = append(validHCUs, i)
-		}
-		return validHCUs, []string{}, []string{}, nil
-	}
-
-	uuidToHCUIdMap, err := hyhcu.GetUniqueIdToDeviceIndexMap()
-
-	if err != nil {
-		fmt.Printf("Failed to get UUID to HCU Id mappings: %v", err)
-		uuidToHCUIdMap = make(map[string][]int)
-	}
-
-	for _, c := range strings.Split(hcus, ",") {
-		if strings.HasPrefix(c, "0x") || strings.HasPrefix(c, "0X") ||
-			(len(c) > 8 && isHexString(c)) {
-			uuid := strings.ToLower(c)
-			if !strings.HasPrefix(uuid, "0x") {
-				uuid = "0x" + uuid
-			}
-			if hcuIds, exists := uuidToHCUIdMap[uuid]; exists {
-				validHCUs = append(validHCUs, hcuIds...)
-			} else {
-				uuid = strings.TrimPrefix(uuid, "0x")
-				if hcuIds, exists := uuidToHCUIdMap[uuid]; exists {
-					validHCUs = append(validHCUs, hcuIds...)
-				} else {
-					invalidHCUs = append(invalidHCUs, c)
-				}
-			}
-		} else if strings.Contains(c, "-") {
-			devsRange := strings.SplitN(c, "-", 2)
-			start, err0 := strconv.Atoi(devsRange[0])
-			end, err1 := strconv.Atoi(devsRange[1])
-			if err0 != nil || err1 != nil ||
-				start < 0 || end < 0 || start > end {
-				invalidHCUsRange = append(invalidHCUsRange, c)
-			} else {
-				for i := start; i <= end; i++ {
-					if i < len(hcusInfo) {
-						validHCUs = append(validHCUs, i)
-					} else {
-						invalidHCUs = append(invalidHCUs, strconv.Itoa(i))
-					}
-				}
-			}
-		} else {
-			i, err := strconv.Atoi(c)
-			if err == nil {
-				if i >= 0 && i < len(hcusInfo) {
-					validHCUs = append(validHCUs, i)
-				} else {
-					invalidHCUs = append(invalidHCUs, c)
-				}
-			} else {
-				invalidHCUs = append(invalidHCUs, c)
-			}
-		}
-	}
-
-	sort.Ints(validHCUs)
-
-	return validHCUs, invalidHCUs, invalidHCUsRange, nil
 }
 
 func isHCUTrackerInitialized() (bool, error) {
@@ -1107,7 +1009,6 @@ func New() (Interface, error) {
 		hcuTrackerLockFile:      hcuTrackerLockFile,
 		isHCUTrackerInitialized: isHCUTrackerInitialized,
 		initializeHCUTracker:    initializeHCUTracker,
-		parseHCUsList:           parseHCUsList,
 		readHCUTrackerFile:      readHCUTrackerFile,
 		readHCUTrackerSnapshot:  readTrackerSnapshot,
 		writeHCUTrackerFile:     writeHCUTrackerFile,
