@@ -6,7 +6,9 @@
 package hcuTracker
 
 import (
+	"fmt"
 	"hcu-container-toolkit/internal/hyhcu"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -68,5 +70,101 @@ func TestConflictingTokenOwnersRejectedBeforeMigration(t *testing.T) {
 		if _, err := decodeTrackerData(strings.NewReader(data)); err == nil {
 			t.Fatal("conflicting token owners accepted")
 		}
+	}
+}
+
+func TestBDFSelectionUsesPhysicalIdentity(t *testing.T) {
+	const bus = "0000:AF:00.0"
+	tracker, data := testTracker(t, true, map[int]hcu_status_t{
+		0: {Accessibility: SHARED_ACCESS},
+		1: {Accessibility: SHARED_ACCESS},
+		2: {Accessibility: SHARED_ACCESS},
+	})
+	data.Buses = map[int]string{0: "0000:81:00.0", 1: bus, 2: bus}
+	tracker.parseHCUsList = func(string) ([]int, []string, []string, error) {
+		t.Fatal("BDF selection used the numeric/UUID parser")
+		return nil, nil, nil, nil
+	}
+	if err := tracker.MakeHCUsExclusive(" 0000:af:00.0,0000:AF:00.0 "); err != nil {
+		t.Fatal(err)
+	}
+	if data.HCUsStatus[0].Accessibility != SHARED_ACCESS {
+		t.Fatal("BDF selection changed an unrelated physical card")
+	}
+	for _, id := range []int{1, 2} {
+		if data.HCUsStatus[id].Accessibility != EXCLUSIVE_ACCESS {
+			t.Fatalf("XCP partition %d did not receive the physical card policy", id)
+		}
+	}
+	ids, err := tracker.ReserveHCUsWithToken("0000:af:00.0", "owner", "token")
+	if err != nil || !slices.Equal(ids, []int{1, 2}) {
+		t.Fatalf("unexpected BDF reservation: %v %v", ids, err)
+	}
+	if reservationCount(data.HCUsStatus[0]) != 0 {
+		t.Fatal("BDF reservation occupied another card")
+	}
+	if err := tracker.MakeHCUsShared("0000:af:00.0"); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int{1, 2} {
+		if data.HCUsStatus[id].Accessibility != SHARED_ACCESS || data.HCUsStatus[id].Reservations["token"] != "owner" {
+			t.Fatal("sharing the selected physical card lost its reservation")
+		}
+	}
+}
+
+func TestMixedBDFSelectionAndInvalidTargets(t *testing.T) {
+	const bus = "0000:af:00.0"
+	for _, tc := range []struct {
+		name, selection string
+		wantErr         bool
+	}{
+		{name: "mixed index", selection: "0," + bus},
+		{name: "mixed UUID", selection: "0xabcdef0123456789," + bus},
+		{name: "unknown BDF", selection: "0,0000:ff:00.0", wantErr: true},
+		{name: "malformed BDF", selection: "0,af:invalid", wantErr: true},
+		{name: "detached BDF", selection: "0,0000:82:00.0", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracker, data := testTracker(t, true, map[int]hcu_status_t{
+				0: {Accessibility: SHARED_ACCESS},
+				1: {Accessibility: SHARED_ACCESS},
+				2: {Accessibility: SHARED_ACCESS},
+			})
+			data.Buses = map[int]string{0: "0000:81:00.0", 1: bus, 2: bus, 3: "0000:82:00.0"}
+			data.Detached = map[string]hcu_status_t{"0000:82:00.0": {ContainerIds: []string{"old"}}}
+			tracker.parseHCUsList = func(value string) ([]int, []string, []string, error) {
+				if value != strings.Split(tc.selection, ",")[0] {
+					return nil, nil, nil, fmt.Errorf("BDF passed to legacy selector parser: %s", value)
+				}
+				return []int{0}, nil, nil, nil
+			}
+			err := tracker.MakeHCUsExclusive(tc.selection)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("unexpected policy verdict: %v", err)
+			}
+			for _, status := range data.HCUsStatus {
+				want := EXCLUSIVE_ACCESS
+				if tc.wantErr {
+					want = SHARED_ACCESS
+				}
+				if status.Accessibility != want {
+					t.Fatal("policy changed a subset of the selected cards")
+				}
+			}
+			_, err = tracker.ReserveHCUsWithToken(tc.selection, "new", "token")
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("unexpected reservation verdict: %v", err)
+			}
+			for _, status := range data.HCUsStatus {
+				want := 1
+				if tc.wantErr {
+					want = 0
+				}
+				if reservationCount(status) != want {
+					t.Fatal("reservation changed a subset of the selected cards")
+				}
+			}
+		})
 	}
 }

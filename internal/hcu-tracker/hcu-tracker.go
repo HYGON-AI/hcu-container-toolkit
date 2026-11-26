@@ -860,7 +860,7 @@ func (hcuTracker *hcu_tracker_t) MakeHCUsExclusive(hcus string) (err error) {
 		return err
 	}
 
-	validHCUs, invalidHCUs, invalidHCUsRange, err := hcuTracker.parseHCUsList(hcus)
+	validHCUs, invalidHCUs, invalidHCUsRange, err := hcuTracker.resolveHCUsList(hcus, hcusTrackerData)
 	if err != nil {
 		fmt.Printf("Failed to parse HCUs list, Error: %v\n", err)
 		return err
@@ -937,7 +937,7 @@ func (hcuTracker *hcu_tracker_t) MakeHCUsShared(hcus string) (err error) {
 		return err
 	}
 
-	validHCUs, invalidHCUs, invalidHCUsRange, err := hcuTracker.parseHCUsList(hcus)
+	validHCUs, invalidHCUs, invalidHCUsRange, err := hcuTracker.resolveHCUsList(hcus, hcusTrackerData)
 	if err != nil {
 		fmt.Printf("Failed to parse HCUs list %v, Error: %v\n", hcus, err)
 		return err
@@ -993,7 +993,7 @@ func (t *hcu_tracker_t) reserve(hcus, id, token string) ([]int, error) {
 	if err != nil {
 		return nil, err
 	}
-	ids, invalid, ranges, err := t.parseHCUsList(hcus)
+	ids, invalid, ranges, err := t.resolveHCUsList(hcus, data)
 	if err != nil {
 		return nil, err
 	}

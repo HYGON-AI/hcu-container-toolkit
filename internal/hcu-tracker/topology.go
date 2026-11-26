@@ -136,3 +136,38 @@ func expandPhysicalIDs(data hcu_tracker_data_t, ids []int) []int {
 	slices.Sort(result)
 	return result
 }
+
+// Resolve BDF selectors from the same topology snapshot used for the update.
+// Numeric indices, ranges and UUIDs retain the existing selector semantics.
+func (t *hcu_tracker_t) resolveHCUsList(hcus string, data hcu_tracker_data_t) ([]int, []string, []string, error) {
+	var ids []int
+	var invalid, ranges, legacy []string
+	for _, selector := range strings.Split(hcus, ",") {
+		selector = strings.TrimSpace(selector)
+		if !strings.Contains(selector, ":") {
+			legacy = append(legacy, selector)
+			continue
+		}
+		found := false
+		for idx, bus := range data.Buses {
+			if _, present := data.HCUsStatus[idx]; present && strings.EqualFold(bus, selector) {
+				ids = append(ids, idx)
+				found = true
+			}
+		}
+		if !found {
+			invalid = append(invalid, selector)
+		}
+	}
+	if len(legacy) > 0 {
+		parsed, bad, badRanges, err := t.parseHCUsList(strings.Join(legacy, ","))
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		ids = append(ids, parsed...)
+		invalid = append(invalid, bad...)
+		ranges = badRanges
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids), invalid, ranges, nil
+}
