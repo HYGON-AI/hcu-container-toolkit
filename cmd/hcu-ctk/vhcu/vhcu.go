@@ -42,6 +42,7 @@ func (m command) build() *cli.Command {
 	vhcuCmd.Subcommands = []*cli.Command{
 		check.NewCommand(m.logger),
 		gc.NewCommand(m.logger),
+		NewResolveCommand(m.logger),
 		list.NewCommand(m.logger),
 		release.NewCommand(m.logger),
 		show.NewCommand(m.logger),
