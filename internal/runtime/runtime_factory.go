@@ -8,6 +8,7 @@ package runtime
 import (
 	"errors"
 	"fmt"
+	"hcu-container-toolkit/internal/admission"
 	"hcu-container-toolkit/internal/config"
 	"hcu-container-toolkit/internal/config/image"
 	"hcu-container-toolkit/internal/info"
@@ -67,7 +68,31 @@ func newHCUContainerRuntime(logger logger.Interface, cfg *config.Config, argv []
 }
 
 // newSpecModifier is a factory method that creates constructs an OCI spec modifer based on the provided config.
-func newSpecModifier(logger logger.Interface, cfg *config.Config, ociSpec oci.Spec, driver *root.Driver, containerId string, runtimeCommand []string) (result oci.SpecModifier, rerr error) {
+func newSpecModifier(l logger.Interface, cfg *config.Config, spec oci.Spec, driver *root.Driver, id string, scope []string) (oci.SpecModifier, error) {
+	raw, err := spec.Load()
+	if err != nil {
+		return nil, err
+	}
+	img, err := image.NewDTKImageFromSpec(raw)
+	if err != nil {
+		return nil, err
+	}
+	// CDI admission requires an upstream runtime allocator; retain its existing
+	// path. Dynamic requests still reach their explicit CDI rejection below.
+	mode := info.ResolveAutoMode(l, cfg.HCUContainerRuntimeConfig.Mode, img)
+	if mode == "cdi" || (!hasWholeRequest(img.DevicesFromEnvvars(image.EnvVarHCUVisibleDevices, image.EnvVarNvidiaVisibleDevices).List()) && img.Getenv(image.EnvVarVHCUVisibleDevices) == "" && img.Getenv(image.EnvVarVHCUMem) == "" && img.Getenv(image.EnvVarVHCUCores) == "") {
+		return newSpecModifierLocked(l, cfg, spec, driver, id, scope, nil)
+	}
+	var result oci.SpecModifier
+	err = admission.Default().WithLock(func(tx *admission.Transaction) error {
+		var err error
+		result, err = newSpecModifierLocked(l, cfg, spec, driver, id, scope, tx)
+		return err
+	})
+	return result, err
+}
+
+func newSpecModifierLocked(logger logger.Interface, cfg *config.Config, ociSpec oci.Spec, driver *root.Driver, containerId string, runtimeCommand []string, tx *admission.Transaction) (result oci.SpecModifier, rerr error) {
 	rawSpec, err := ociSpec.Load()
 	if err != nil {
 		return nil, fmt.Errorf("failed to load OCI spec: %v", err)
@@ -78,7 +103,7 @@ func newSpecModifier(logger logger.Interface, cfg *config.Config, ociSpec oci.Sp
 	// HCU_VISIBLE_DEVICES=<idx> on a full-card short circuit) into the raw
 	// spec, so the graphics modifier picks the mounts up through the
 	// existing code path with zero changes there.
-	vhcuModifier, cleanup, err := newVHCUModifier(logger, cfg, rawSpec, containerId, runtimeCommand)
+	vhcuModifier, cleanup, err := newVHCUModifier(logger, cfg, rawSpec, containerId, runtimeCommand, tx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to allocate dynamic vHCU: %v", err)
 	}
@@ -100,6 +125,33 @@ func newSpecModifier(logger logger.Interface, cfg *config.Config, ociSpec oci.Sp
 	modeModifier, err := newModeModifier(logger, mode, cfg, ociSpec, image)
 	if err != nil {
 		return nil, err
+	}
+
+	if mode != "cdi" {
+		canonical, release, err := prepareAdmission(cfg, image, tx, runtimeCommand)
+		if err != nil {
+			return nil, err
+		}
+		image = canonical
+		previous := cleanup
+		cleanup = func() error {
+			var err error
+			if release != nil {
+				err = release()
+			}
+			if previous != nil {
+				err = errors.Join(err, previous())
+			}
+			return err
+		}
+		if image.ReservationToken != "" {
+			path, err := dynamicVHCUHookPath(logger, cfg.HCUCTKConfig.Path)
+			if err != nil {
+				return nil, err
+			}
+			cfg.HCUCTKConfig.Path = path
+		}
+
 	}
 
 	isMount := image.LoadHyhalMethod(loadHyhalMethodEnvvar)

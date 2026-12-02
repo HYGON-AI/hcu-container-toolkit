@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hcu-container-toolkit/cmd/hcu-ctk/hcu-tracker/disable"
 	"hcu-container-toolkit/cmd/hcu-ctk/hcu-tracker/enable"
+	"hcu-container-toolkit/cmd/hcu-ctk/hcu-tracker/gc"
 	"hcu-container-toolkit/cmd/hcu-ctk/hcu-tracker/initialize"
 	"hcu-container-toolkit/cmd/hcu-ctk/hcu-tracker/release"
 	"hcu-container-toolkit/cmd/hcu-ctk/hcu-tracker/reset"
@@ -37,13 +38,14 @@ func (m command) build() *cli.Command {
 		Usage: "HCU Tracker  related commands",
 		UsageText: `hcu-ctk hcu-tracker [hcu-ids] [accessibility]
     Arguments:
-        hcu-ids          Comma-separated list of HCU IDs (comma separated list, range operator, all)
+        hcu-ids          HCU indices, ranges, UUIDs, PCI BDFs, or all (comma-separated)
         accessibility    Must be either 'exclusive' or 'shared'
 		
 	Examples:
         hcu-ctk hcu-tracker 0,1,2 exclusive
         hcu-ctk hcu-tracker 0,1-2 shared
         hcu-ctk hcu-tracker all shared
+        hcu-ctk hcu-tracker 0000:07:00.0 exclusive
 
 OR
 
@@ -53,6 +55,7 @@ hcu-ctk hcu-tracker [command] [options]`,
 	}
 
 	hcuTrackerCmd.Subcommands = []*cli.Command{
+		gc.NewCommand(),
 		disable.NewCommand(m.logger),
 		enable.NewCommand(m.logger),
 		initialize.NewCommand(m.logger),
@@ -91,12 +94,11 @@ func (m command) performAction(c *cli.Context) error {
 
 	switch operation {
 	case "exclusive":
-		hcuTracker.MakeHCUsExclusive(hcuIDs)
+		return hcuTracker.MakeHCUsExclusive(hcuIDs)
 	case "shared":
-		hcuTracker.MakeHCUsShared(hcuIDs)
+		return hcuTracker.MakeHCUsShared(hcuIDs)
 	default:
 		return cli.Exit("Error: Invalid operation. Must be 'exclusive' or 'shared", 1)
 	}
 
-	return nil
 }

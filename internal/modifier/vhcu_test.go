@@ -159,3 +159,14 @@ func TestVHCUModifierNilAllocation(t *testing.T) {
 		t.Fatal("nil allocation must yield a nil modifier")
 	}
 }
+
+func TestFullCardEnvUsesDriverPCIIdentity(t *testing.T) {
+	spec := newSpec(nil)
+	alloc := &vhcu.Allocation{FullCard: true, DeviceIndex: 0, PciBusID: "0000:82:00.0"}
+	if err := ApplyVHCUEnv(spec, alloc); err != nil {
+		t.Fatal(err)
+	}
+	if got := getenv(spec, image.EnvVarHCUVisibleDevices); got != "0000:82:00.0" {
+		t.Fatalf("driver index leaked into physical selector: %s", got)
+	}
+}

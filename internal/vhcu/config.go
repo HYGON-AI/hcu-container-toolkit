@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"time"
 
+	"hcu-container-toolkit/internal/admission"
 	"hcu-container-toolkit/internal/config"
+	hcuTracker "hcu-container-toolkit/internal/hcu-tracker"
 	"hcu-container-toolkit/internal/logger"
 )
 
@@ -66,5 +68,9 @@ func NewManagerFromConfig(l logger.Interface, cfg config.RuntimeConfig) (*Manage
 		l.Debugf("Resolved hy-smi through PATH: %s (consider setting hcu-container-runtime.vhcu.hysmi-path)", hysmiPath)
 	}
 
-	return NewManager(l, opts, NewSmiBackend(hysmiPath)), nil
+	m := NewManager(l, opts, NewSmiBackend(hysmiPath))
+	m.admissionStore = admission.Default()
+	m.allocator.admissionStore = m.admissionStore
+	m.allocator.legacyOccupied = hcuTracker.OccupiedBusIDs
+	return m, nil
 }

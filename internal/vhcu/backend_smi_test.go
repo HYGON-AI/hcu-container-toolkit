@@ -208,7 +208,7 @@ type recordingBackend struct {
 func newRecordingBackend() *recordingBackend {
 	rb := &recordingBackend{
 		smiBackend: &smiBackend{path: "/usr/bin/hy-smi"},
-		responses:  make(map[string]string),
+		responses:  map[string]string{"--showbus --json": `{"card0":{"PCI Bus":"0000:81:00.0 --> SN: test"}}`},
 	}
 	rb.run = func(args ...string) (string, error) {
 		rb.args = append(rb.args, args)
@@ -432,5 +432,21 @@ func TestHySmiRejectsFailureWithSuccessfulExit(t *testing.T) {
 	}
 	if _, err := runHySmi(path, "virtual", "--destroy-vdevices", "-v", "0"); err == nil {
 		t.Fatal("driver error text was ignored")
+	}
+}
+
+func TestDriverPCIIdentityDoesNotUseSortedOrder(t *testing.T) {
+	rb := newRecordingBackend()
+	rb.responses["virtual --show-device-info"] = sampleDeviceInfoTwoCards
+	rb.responses["--showbus --json"] = `{"card0":{"PCI Bus":"0000:82:00.0"},"card1":{"PCI Bus":"0000:81:00.0"}}`
+	cards, err := rb.PhysicalDevices()
+	if err != nil || cards[0].BusID != "0000:82:00.0" || cards[1].BusID != "0000:81:00.0" {
+		t.Fatalf("wrong physical identity: %v %v", cards, err)
+	}
+	for _, bad := range []string{`{}`, `{"card1":{"PCI Bus":"0000:81:00.0"}}`, `{"card0":{"PCI Bus":"garbage"}}`, `{"card0":{"PCI Bus":"0000:81:00.0"},"card1":{"PCI Bus":"0000:81:00.0"}}`} {
+		rb.responses["--showbus --json"] = bad
+		if _, err := rb.PhysicalDevices(); err == nil {
+			t.Fatalf("accepted unknown/ambiguous identity %s", bad)
+		}
 	}
 }

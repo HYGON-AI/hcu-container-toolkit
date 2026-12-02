@@ -8,14 +8,13 @@ package hcuTracker
 import (
 	"encoding/json"
 	"fmt"
+	"hcu-container-toolkit/internal/devices"
 	"hcu-container-toolkit/internal/hyhcu"
+	"io"
 	"os"
-	"os/signal"
 	"reflect"
-	"sort"
-	"strconv"
+	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -52,6 +51,8 @@ type Interface interface {
 
 	// Reserve HCUs for a container
 	ReserveHCUs(hcus string, containerId string) ([]int, error)
+	ReserveHCUsWithToken(hcus, containerID, token string) ([]int, error)
+	ReleaseReservation(containerID, token string) error
 
 	// Release all HCUs linked to a container
 	ReleaseHCUs(containerId string) error
@@ -68,13 +69,20 @@ type hcu_status_t struct {
 	Accessibility accessibility `json:"accessibility"`
 
 	// Container Ids of the containers to which the HCU is assigned
-	ContainerIds []string `json:"containerIds"`
+	ContainerIds    []string          `json:"containerIds"`
+	ContainerLeases map[string]string `json:"containerLeases,omitempty"`
+	Reservations    map[string]string `json:"reservations,omitempty"`
 }
 
 type hcu_tracker_data_t struct {
 	//Status of HCU Tracker
-	Enabled bool `json:"enabled"`
+	Enabled bool   `json:"enabled"`
+	BootID  string `json:"bootID,omitempty"`
 
+	// Persistent policies and physical identities survive index/topology changes.
+	Buses    map[int]string           `json:"busIDs,omitempty"`
+	Policies map[string]accessibility `json:"policies,omitempty"`
+	Detached map[string]hcu_status_t  `json:"detached,omitempty"`
 	//Status of all HCUs
 	HCUsStatus map[int]hcu_status_t `json:"hcusStatus"`
 
@@ -89,10 +97,6 @@ type isHCUTrackerInitializedType func() (bool, error)
 // initializeHCUTrackerType is the type for functions that
 // initialize HCU Tracker
 type initializeHCUTrackerType func() error
-
-// parseHCUsListType is the type for functions that parse
-// HCU list strings and returns the valid and invalid HCU Ids
-type parseHCUsListType func(string) ([]int, []string, []string, error)
 
 // readHCUTrackerFileType is the type for functions that
 // read the HCU Tracker file and return the HCUs status
@@ -116,11 +120,9 @@ type hcu_tracker_t struct {
 	// function to initialize HCU Tracker
 	initializeHCUTracker initializeHCUTrackerType
 
-	// function to parse HCU list strings
-	parseHCUsList parseHCUsListType
-
 	// function to read HCU Tracker file
-	readHCUTrackerFile readHCUTrackerFileType
+	readHCUTrackerFile     readHCUTrackerFileType
+	readHCUTrackerSnapshot readHCUTrackerFileType
 
 	// function to write HCU Tracker file
 	writeHCUTrackerFile writeHCUTrackerFileType
@@ -134,31 +136,18 @@ const (
 	hcuTrackerLockFile = "/var/log/hcu-tracker.lock"
 )
 
-func setupSignalHandler(lock *flock.Flock) {
-	c := make(chan os.Signal, 1)
-	signal.Notify(c, syscall.SIGINT, syscall.SIGTERM)
-
-	go func() {
-		sig := <-c
-		fmt.Printf("Received signal: %v. Cleaning up...\n", sig)
-		if lock != nil {
-			_ = lock.Unlock()
-		}
-		os.Exit(1)
-	}()
-}
-
 func acquireLock(lockFile string) (*flock.Flock, error) {
 	lock := flock.New(lockFile)
 
 	timeout := time.After(10 * time.Second)
-	tick := time.Tick(100 * time.Millisecond)
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
 
 	for {
 		select {
 		case <-timeout:
 			return nil, fmt.Errorf("Acquiring lock timeout exceeded")
-		case <-tick:
+		case <-ticker.C:
 			locker, err := lock.TryLock()
 			if err != nil {
 				return nil, fmt.Errorf("Failed to acquire lock, Error: %v", err)
@@ -168,95 +157,6 @@ func acquireLock(lockFile string) (*flock.Flock, error) {
 			}
 		}
 	}
-}
-
-func parseHCUsList(hcus string) ([]int, []string, []string, error) {
-	// isHexString checks if a string contains only hexadecimal characters
-	isHexString := func(s string) bool {
-		if len(s) == 0 {
-			return false
-		}
-		for _, c := range s {
-			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-				return false
-			}
-		}
-		return true
-	}
-
-	validHCUs := []int{}
-	invalidHCUs := []string{}
-	invalidHCUsRange := []string{}
-
-	hcusInfo, err := hyhcu.GetHYHCUs()
-	if err != nil {
-		return []int{}, []string{}, []string{}, fmt.Errorf("Failed to get HCU info, Error: %v", err)
-	}
-
-	if hcus == "all" || hcus == "All" || hcus == "ALL" {
-		for i := 0; i < len(hcusInfo); i++ {
-			validHCUs = append(validHCUs, i)
-		}
-		return validHCUs, []string{}, []string{}, nil
-	}
-
-	uuidToHCUIdMap, err := hyhcu.GetUniqueIdToDeviceIndexMap()
-
-	if err != nil {
-		fmt.Printf("Failed to get UUID to HCU Id mappings: %v", err)
-		uuidToHCUIdMap = make(map[string][]int)
-	}
-
-	for _, c := range strings.Split(hcus, ",") {
-		if strings.HasPrefix(c, "0x") || strings.HasPrefix(c, "0X") ||
-			(len(c) > 8 && isHexString(c)) {
-			uuid := strings.ToLower(c)
-			if !strings.HasPrefix(uuid, "0x") {
-				uuid = "0x" + uuid
-			}
-			if hcuIds, exists := uuidToHCUIdMap[uuid]; exists {
-				validHCUs = append(validHCUs, hcuIds...)
-			} else {
-				uuid = strings.TrimPrefix(uuid, "0x")
-				if hcuIds, exists := uuidToHCUIdMap[uuid]; exists {
-					validHCUs = append(validHCUs, hcuIds...)
-				} else {
-					invalidHCUs = append(invalidHCUs, c)
-				}
-			}
-		} else if strings.Contains(c, "-") {
-			devsRange := strings.SplitN(c, "-", 2)
-			start, err0 := strconv.Atoi(devsRange[0])
-			end, err1 := strconv.Atoi(devsRange[1])
-			if err0 != nil || err1 != nil ||
-				start < 0 || end < 0 || start > end {
-				invalidHCUsRange = append(invalidHCUsRange, c)
-			} else {
-				for i := start; i <= end; i++ {
-					if i < len(hcusInfo) {
-						validHCUs = append(validHCUs, i)
-					} else {
-						invalidHCUs = append(invalidHCUs, strconv.Itoa(i))
-					}
-				}
-			}
-		} else {
-			i, err := strconv.Atoi(c)
-			if err == nil {
-				if i >= 0 && i < len(hcusInfo) {
-					validHCUs = append(validHCUs, i)
-				} else {
-					invalidHCUs = append(invalidHCUs, c)
-				}
-			} else {
-				invalidHCUs = append(invalidHCUs, c)
-			}
-		}
-	}
-
-	sort.Ints(validHCUs)
-
-	return validHCUs, invalidHCUs, invalidHCUsRange, nil
 }
 
 func isHCUTrackerInitialized() (bool, error) {
@@ -273,6 +173,13 @@ func isHCUTrackerInitialized() (bool, error) {
 }
 
 func readHCUTrackerFile() (hcu_tracker_data_t, error) {
+	data, err := readTrackerSnapshot()
+	if err != nil {
+		return data, err
+	}
+	return reconcileCurrentTopology(data)
+}
+func readTrackerSnapshot() (hcu_tracker_data_t, error) {
 	file, err := os.Open(hcuTrackerFile)
 	if err != nil {
 		return hcu_tracker_data_t{HCUsStatus: make(map[int]hcu_status_t), HCUsInfo: make(map[int]hyhcu.DeviceInfo)},
@@ -280,18 +187,135 @@ func readHCUTrackerFile() (hcu_tracker_data_t, error) {
 	}
 	defer file.Close()
 
-	var hcuTrackerData hcu_tracker_data_t
-	decoder := json.NewDecoder(file)
-	if err := decoder.Decode(&hcuTrackerData); err != nil {
-		return hcu_tracker_data_t{HCUsStatus: make(map[int]hcu_status_t), HCUsInfo: make(map[int]hyhcu.DeviceInfo)},
-			fmt.Errorf("Failed to decode JSON, Error: %v", err)
+	hcuTrackerData, err := decodeTrackerData(file)
+	if err != nil {
+		return hcu_tracker_data_t{}, err
+	}
+	current := trackerBootID()
+	if hcuTrackerData.BootID != "" && current != "" && hcuTrackerData.BootID != current {
+		for idx, status := range hcuTrackerData.HCUsStatus {
+			status.ContainerIds = nil
+			status.ContainerLeases = nil
+			status.Reservations = nil
+			hcuTrackerData.HCUsStatus[idx] = status
+		}
+		hcuTrackerData.Detached = nil
+		hcuTrackerData.BootID = current
 	}
 	return hcuTrackerData, nil
 }
 
+func decodeTrackerData(r io.Reader) (hcu_tracker_data_t, error) {
+	var data hcu_tracker_data_t
+	d := json.NewDecoder(r)
+	if err := d.Decode(&data); err != nil {
+		return data, fmt.Errorf("invalid tracker state: %w", err)
+	}
+	var extra any
+	if err := d.Decode(&extra); err != io.EOF {
+		return data, fmt.Errorf("invalid trailing tracker state")
+	}
+	if data.HCUsStatus == nil || data.HCUsInfo == nil || len(data.HCUsStatus) != len(data.HCUsInfo) {
+		return data, fmt.Errorf("incomplete tracker topology")
+	}
+	for id, status := range data.HCUsStatus {
+		if _, ok := data.HCUsInfo[id]; !ok || id < 0 {
+			return data, fmt.Errorf("missing tracker identity for HCU %d", id)
+		}
+		if status.Accessibility != SHARED_ACCESS && status.Accessibility != EXCLUSIVE_ACCESS {
+			return data, fmt.Errorf("invalid accessibility on HCU %d", id)
+		}
+		if slices.Contains(status.ContainerIds, "") {
+			return data, fmt.Errorf("empty reservation owner on HCU %d", id)
+		}
+		for token, owner := range status.Reservations {
+			if token == "" || owner == "" || !slices.Contains(status.ContainerIds, owner) {
+				return data, fmt.Errorf("inconsistent scoped reservation on HCU %d", id)
+			}
+		}
+		for owner, token := range status.ContainerLeases {
+			if token == "" || !slices.Contains(status.ContainerIds, owner) {
+				return data, fmt.Errorf("inconsistent reservation token on HCU %d", id)
+			}
+		}
+	}
+	for bus, policy := range data.Policies {
+		if bus == "" || (policy != SHARED_ACCESS && policy != EXCLUSIVE_ACCESS) {
+			return data, fmt.Errorf("invalid physical access policy")
+		}
+	}
+	for idx, bus := range data.Buses {
+		if _, ok := data.HCUsStatus[idx]; !ok || bus == "" {
+			return data, fmt.Errorf("invalid stable tracker identity")
+		}
+	}
+	for bus, status := range data.Detached {
+		if bus == "" || reservationCount(status) == 0 || slices.Contains(status.ContainerIds, "") {
+			return data, fmt.Errorf("invalid detached reservation")
+		}
+		for token, owner := range status.Reservations {
+			if token == "" || owner == "" || !slices.Contains(status.ContainerIds, owner) {
+				return data, fmt.Errorf("invalid detached reservation token")
+			}
+		}
+	}
+
+	if _, err := reservationOwners(data); err != nil {
+		return data, err
+	}
+	if len(data.Buses) > 0 && len(data.Buses) != len(data.HCUsStatus) {
+		return data, fmt.Errorf("incomplete stable tracker identities")
+	}
+
+	return data, nil
+}
+
+// reservationOwners validates and indexes every scoped reservation in the
+// tracker file. A token is an allocation incarnation and must have one owner
+// across all physical cards, including detached records and sibling DRM slots.
+func reservationOwners(data hcu_tracker_data_t) (map[string]string, error) {
+	owners := map[string]string{}
+	check := func(status hcu_status_t, token, owner string) error {
+		if token == "" || owner == "" || !slices.Contains(status.ContainerIds, owner) {
+			return fmt.Errorf("invalid reservation owner")
+		}
+		if previous, ok := owners[token]; ok && previous != owner {
+			return fmt.Errorf("conflicting reservation owner for token %s", token)
+		}
+		owners[token] = owner
+		return nil
+	}
+	checkStatus := func(status hcu_status_t) error {
+		for token, owner := range status.Reservations {
+			if err := check(status, token, owner); err != nil {
+				return err
+			}
+		}
+		for owner, token := range status.ContainerLeases {
+			if err := check(status, token, owner); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, status := range data.HCUsStatus {
+		if err := checkStatus(status); err != nil {
+			return nil, err
+		}
+	}
+	for _, status := range data.Detached {
+		if err := checkStatus(status); err != nil {
+			return nil, err
+		}
+	}
+	return owners, nil
+}
+
 func writeHCUTrackerFile(hcuTrackerData hcu_tracker_data_t) error {
+	rememberPolicies(&hcuTrackerData)
+	hcuTrackerData.BootID = trackerBootID()
 	tempPath := hcuTrackerFile + ".tmp"
-	tempFile, err := os.Create(tempPath)
+	tempFile, err := os.OpenFile(tempPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
 		return fmt.Errorf("Error creating temp file, Error: %v", err)
 	}
@@ -309,7 +333,10 @@ func writeHCUTrackerFile(hcuTrackerData hcu_tracker_data_t) error {
 		return fmt.Errorf("Error syncing temp file: %v", err)
 	}
 
-	tempFile.Close()
+	if err := tempFile.Close(); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
 
 	if err := os.Rename(tempPath, hcuTrackerFile); err != nil {
 		return fmt.Errorf("Error renaming temp file: %v", err)
@@ -318,6 +345,22 @@ func writeHCUTrackerFile(hcuTrackerData hcu_tracker_data_t) error {
 }
 
 func initializeHCUTracker() error {
+	var previous hcu_tracker_data_t
+	if old, err := readTrackerSnapshot(); err == nil {
+		previous = old
+		for _, status := range old.Detached {
+			if reservationCount(status) > 0 {
+				return fmt.Errorf("cannot reset tracker with detached reservations")
+			}
+		}
+		for _, status := range old.HCUsStatus {
+			if len(status.ContainerIds) > 0 {
+				return fmt.Errorf("cannot reset tracker with active reservations; release or reconcile them first")
+			}
+		}
+	} else if _, statErr := os.Stat(hcuTrackerFile); !os.IsNotExist(statErr) {
+		return err
+	}
 	hcusInfo, err := hyhcu.GetHYHCUs()
 	if err != nil {
 		return fmt.Errorf("Failed to get HY HCUs info, Error: %v", err)
@@ -349,6 +392,24 @@ func initializeHCUTracker() error {
 		}
 	}
 
+	if len(previous.HCUsInfo) > 0 && reflect.DeepEqual(previous.HCUsInfo, hcuTrackerData.HCUsInfo) {
+		previous, err = reconcileCurrentTopology(previous)
+		if err != nil {
+			return err
+		}
+	}
+	hcuTrackerData.Policies = previous.Policies
+	hcuTrackerData.Buses = map[int]string{}
+	for idx, info := range hcuTrackerData.HCUsInfo {
+		bus, err := devices.BusForDRM(info.DrmDevices)
+		if err != nil {
+			return err
+		}
+		hcuTrackerData.Buses[idx] = bus
+		status := hcuTrackerData.HCUsStatus[idx]
+		status.Accessibility = hcuTrackerData.Policies[bus]
+		hcuTrackerData.HCUsStatus[idx] = status
+	}
 	return writeHCUTrackerFile(hcuTrackerData)
 }
 
@@ -364,8 +425,7 @@ func validateHCUsInfo(savedHCUsInfo map[int]hyhcu.DeviceInfo) (bool, error) {
 
 	equal := reflect.DeepEqual(savedHCUsInfo, currentHCUsInfo)
 	if equal != true {
-		fmt.Printf("HCUs info is invalid. Please reset HCU Tracker.\n")
-		return false, nil
+		return false, fmt.Errorf("HCU topology changed; reconcile active containers before resetting tracker")
 	}
 
 	return true, nil
@@ -382,7 +442,6 @@ func (hcuTracker *hcu_tracker_t) Init() (err error) {
 			_ = lock.Unlock()
 		}
 	}()
-	setupSignalHandler(lock)
 
 	defer func() {
 		if r := recover(); r != nil {
@@ -409,7 +468,6 @@ func (hcuTracker *hcu_tracker_t) Enable() (err error) {
 			_ = lock.Unlock()
 		}
 	}()
-	setupSignalHandler(lock)
 
 	defer func() {
 		if r := recover(); r != nil {
@@ -440,18 +498,11 @@ func (hcuTracker *hcu_tracker_t) Enable() (err error) {
 		return nil
 	}
 
-	err = hcuTracker.initializeHCUTracker()
-	if err != nil {
-		fmt.Printf("Failed to enable HCU Tracker, Error: %v\n", err)
-		return err
+	for idx, status := range hcusTrackerData.HCUsStatus {
+		if status.Accessibility == EXCLUSIVE_ACCESS && reservationCount(status) > 1 {
+			return fmt.Errorf("cannot enable exclusive policy on HCU %d with multiple reservations; change policy to shared first", idx)
+		}
 	}
-
-	hcusTrackerData, err = hcuTracker.readHCUTrackerFile()
-	if err != nil {
-		fmt.Printf("Failed to enable HCU Tracker, Error: %v\n", err)
-		return err
-	}
-
 	hcusTrackerData.Enabled = true
 
 	err = hcuTracker.writeHCUTrackerFile(hcusTrackerData)
@@ -475,7 +526,6 @@ func (hcuTracker *hcu_tracker_t) Disable() (err error) {
 			_ = lock.Unlock()
 		}
 	}()
-	setupSignalHandler(lock)
 
 	defer func() {
 		if r := recover(); r != nil {
@@ -526,7 +576,6 @@ func (hcuTracker *hcu_tracker_t) Reset() (err error) {
 			_ = lock.Unlock()
 		}
 	}()
-	setupSignalHandler(lock)
 
 	defer func() {
 		if r := recover(); r != nil {
@@ -549,7 +598,11 @@ func (hcuTracker *hcu_tracker_t) Reset() (err error) {
 			return err
 		}
 	} else {
-		hcusTrackerData, err := hcuTracker.readHCUTrackerFile()
+		read := hcuTracker.readHCUTrackerFile
+		if hcuTracker.readHCUTrackerSnapshot != nil {
+			read = hcuTracker.readHCUTrackerSnapshot
+		}
+		hcusTrackerData, err := read()
 		if err != nil {
 			fmt.Printf("Failed to reset HCU Tracker, Error: %v\n", err)
 			return err
@@ -597,7 +650,6 @@ func (hcuTracker *hcu_tracker_t) ShowStatus() (err error) {
 			_ = lock.Unlock()
 		}
 	}()
-	setupSignalHandler(lock)
 
 	defer func() {
 		if r := recover(); r != nil {
@@ -625,8 +677,7 @@ func (hcuTracker *hcu_tracker_t) ShowStatus() (err error) {
 	}
 
 	if hcusTrackerData.Enabled == false {
-		fmt.Printf("HCU Tracker is disabled\n")
-		return nil
+		fmt.Printf("HCU Tracker accessibility policy is disabled (whole-card reservations are still tracked)\n")
 	}
 
 	result, err := hcuTracker.validateHCUsInfo(hcusTrackerData.HCUsInfo)
@@ -662,6 +713,10 @@ func (hcuTracker *hcu_tracker_t) ShowStatus() (err error) {
 		}
 	}
 
+	for bus, status := range hcusTrackerData.Detached {
+		fmt.Printf("Detached card %s: %v (reservations retained)\n", bus, status.ContainerIds)
+	}
+
 	return nil
 }
 
@@ -676,7 +731,6 @@ func (hcuTracker *hcu_tracker_t) MakeHCUsExclusive(hcus string) (err error) {
 			_ = lock.Unlock()
 		}
 	}()
-	setupSignalHandler(lock)
 
 	defer func() {
 		if r := recover(); r != nil {
@@ -703,37 +757,30 @@ func (hcuTracker *hcu_tracker_t) MakeHCUsExclusive(hcus string) (err error) {
 		return err
 	}
 
-	if hcusTrackerData.Enabled == false {
-		fmt.Printf("HCU Tracker is disabled\n")
-		return nil
-	}
-
 	result, err := hcuTracker.validateHCUsInfo(hcusTrackerData.HCUsInfo)
 	if err != nil || result != true {
 		return err
 	}
 
-	validHCUs, invalidHCUs, invalidHCUsRange, err := hcuTracker.parseHCUsList(hcus)
+	validHCUs, invalidHCUs, invalidHCUsRange, err := hcuTracker.resolveHCUsList(hcus, hcusTrackerData)
 	if err != nil {
 		fmt.Printf("Failed to parse HCUs list, Error: %v\n", err)
 		return err
 	}
 
-	hcusMadeExclusive := []int{}
-	hcusNotMadeExclusive := []int{}
-
-	for _, hcuId := range validHCUs {
-		if len(hcusTrackerData.HCUsStatus[hcuId].ContainerIds) < 2 {
-			hcusTrackerData.HCUsStatus[hcuId] = hcu_status_t{
-				UUID:          hcusTrackerData.HCUsStatus[hcuId].UUID,
-				PartitionType: hcusTrackerData.HCUsStatus[hcuId].PartitionType,
-				Accessibility: EXCLUSIVE_ACCESS,
-				ContainerIds:  hcusTrackerData.HCUsStatus[hcuId].ContainerIds,
-			}
-			hcusMadeExclusive = append(hcusMadeExclusive, hcuId)
-		} else {
-			hcusNotMadeExclusive = append(hcusNotMadeExclusive, hcuId)
+	if len(invalidHCUs) > 0 || len(invalidHCUsRange) > 0 {
+		return fmt.Errorf("invalid HCUs %v ranges %v", invalidHCUs, invalidHCUsRange)
+	}
+	validHCUs = expandPhysicalIDs(hcusTrackerData, validHCUs)
+	for _, idx := range validHCUs {
+		if reservationCount(hcusTrackerData.HCUsStatus[idx]) > 1 {
+			return fmt.Errorf("cannot make HCU %d exclusive: multiple containers are using it", idx)
 		}
+	}
+	for _, idx := range validHCUs {
+		status := hcusTrackerData.HCUsStatus[idx]
+		status.Accessibility = EXCLUSIVE_ACCESS
+		hcusTrackerData.HCUsStatus[idx] = status
 	}
 
 	err = hcuTracker.writeHCUTrackerFile(hcusTrackerData)
@@ -742,17 +789,8 @@ func (hcuTracker *hcu_tracker_t) MakeHCUsExclusive(hcus string) (err error) {
 		return err
 	}
 
-	if len(hcusMadeExclusive) > 0 {
-		fmt.Printf("HCUs %v have been made exclusive\n", hcusMadeExclusive)
-	}
-	if len(hcusNotMadeExclusive) > 0 {
-		fmt.Printf("HCUs %v have not been made exclusive because more than one container is currently using it\n", hcusNotMadeExclusive)
-	}
-	if len(invalidHCUsRange) > 0 {
-		fmt.Printf("Ignoring %v HCUs Ranges as they are invalid\n", invalidHCUsRange)
-	}
-	if len(invalidHCUs) > 0 {
-		fmt.Printf("Ignoring %v HCUs as they are invalid\n", invalidHCUs)
+	if len(validHCUs) > 0 {
+		fmt.Printf("HCUs %v have been made exclusive\n", validHCUs)
 	}
 
 	return nil
@@ -769,7 +807,6 @@ func (hcuTracker *hcu_tracker_t) MakeHCUsShared(hcus string) (err error) {
 			_ = lock.Unlock()
 		}
 	}()
-	setupSignalHandler(lock)
 
 	defer func() {
 		if r := recover(); r != nil {
@@ -797,29 +834,25 @@ func (hcuTracker *hcu_tracker_t) MakeHCUsShared(hcus string) (err error) {
 		return err
 	}
 
-	if hcusTrackerData.Enabled == false {
-		fmt.Printf("HCU Tracker is disabled\n")
-		return nil
-	}
-
 	result, err := hcuTracker.validateHCUsInfo(hcusTrackerData.HCUsInfo)
 	if err != nil || result != true {
 		return err
 	}
 
-	validHCUs, invalidHCUs, invalidHCUsRange, err := hcuTracker.parseHCUsList(hcus)
+	validHCUs, invalidHCUs, invalidHCUsRange, err := hcuTracker.resolveHCUsList(hcus, hcusTrackerData)
 	if err != nil {
 		fmt.Printf("Failed to parse HCUs list %v, Error: %v\n", hcus, err)
 		return err
 	}
 
-	for _, hcuId := range validHCUs {
-		hcusTrackerData.HCUsStatus[hcuId] = hcu_status_t{
-			UUID:          hcusTrackerData.HCUsStatus[hcuId].UUID,
-			PartitionType: hcusTrackerData.HCUsStatus[hcuId].PartitionType,
-			Accessibility: SHARED_ACCESS,
-			ContainerIds:  hcusTrackerData.HCUsStatus[hcuId].ContainerIds,
-		}
+	if len(invalidHCUs) > 0 || len(invalidHCUsRange) > 0 {
+		return fmt.Errorf("invalid HCUs %v ranges %v", invalidHCUs, invalidHCUsRange)
+	}
+	validHCUs = expandPhysicalIDs(hcusTrackerData, validHCUs)
+	for _, idx := range validHCUs {
+		status := hcusTrackerData.HCUsStatus[idx]
+		status.Accessibility = SHARED_ACCESS
+		hcusTrackerData.HCUsStatus[idx] = status
 	}
 
 	err = hcuTracker.writeHCUTrackerFile(hcusTrackerData)
@@ -831,174 +864,144 @@ func (hcuTracker *hcu_tracker_t) MakeHCUsShared(hcus string) (err error) {
 	if len(validHCUs) > 0 {
 		fmt.Printf("HCUs %v have been made shared\n", validHCUs)
 	}
-	if len(invalidHCUsRange) > 0 {
-		fmt.Printf("Ignoring %v HCUs Ranges as they are invalid\n", invalidHCUsRange)
-	}
-	if len(invalidHCUs) > 0 {
-		fmt.Printf("Ignoring %v HCUs as they are invalid\n", invalidHCUs)
-	}
 
 	return nil
 }
 
-func (hcuTracker *hcu_tracker_t) ReserveHCUs(hcus string, containerId string) (allocatedHCUs []int, err error) {
-	lock, err := acquireLock(hcuTracker.hcuTrackerLockFile)
-	if err != nil {
-		return nil, fmt.Errorf("ReserveHCUs lock failed: %v", err)
+// ReserveHCUs is retained for callers without a scoped lease token.
+func (t *hcu_tracker_t) ReserveHCUs(hcus, id string) ([]int, error) { return t.reserve(hcus, id, "") }
+func (t *hcu_tracker_t) ReserveHCUsWithToken(hcus, id, token string) ([]int, error) {
+	if token == "" {
+		return nil, fmt.Errorf("reservation token is required")
 	}
-
-	defer func() {
-		if lock != nil {
-			_ = lock.Unlock()
-		}
-	}()
-	setupSignalHandler(lock)
-
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("Panic in ReserveHCUs: %v", r)
-			allocatedHCUs = []int{}
-		}
-	}()
-
-	hcuTrackerInitialized, err := hcuTracker.isHCUTrackerInitialized()
+	return t.reserve(hcus, id, token)
+}
+func (t *hcu_tracker_t) reserve(hcus, id, token string) ([]int, error) {
+	lock, err := acquireLock(t.hcuTrackerLockFile)
 	if err != nil {
-		fmt.Printf("Failed to check if HCU Tracker is initialized, Error:%v\n", err)
-		return []int{}, err
+		return nil, err
 	}
-
-	if !hcuTrackerInitialized {
-		err = hcuTracker.initializeHCUTracker()
-		if err != nil {
-			return []int{}, err
+	defer lock.Unlock()
+	initialized, err := t.isHCUTrackerInitialized()
+	if err != nil {
+		return nil, err
+	}
+	if !initialized {
+		if err := t.initializeHCUTracker(); err != nil {
+			return nil, err
 		}
 	}
-
-	hcusTrackerData, err := hcuTracker.readHCUTrackerFile()
+	data, err := t.readHCUTrackerFile()
 	if err != nil {
-		fmt.Printf("Failed to reserve HCUs %v, Error:%v\n", hcus, err)
-		return []int{}, err
+		return nil, err
 	}
-
-	validHCUs, invalidHCUs, invalidHCUsRange, err := hcuTracker.parseHCUsList(hcus)
+	ids, invalid, ranges, err := t.resolveHCUsList(hcus, data)
 	if err != nil {
-		fmt.Printf("Failed to parse HCUs list %v, Error: %v\n", hcus, err)
-		return []int{}, err
+		return nil, err
 	}
-	if len(invalidHCUsRange) > 0 {
-		fmt.Printf("Ignoring %v HCUs Ranges as they are invalid\n", invalidHCUsRange)
+	if len(invalid) > 0 || len(ranges) > 0 {
+		return nil, fmt.Errorf("invalid HCUs %v ranges %v", invalid, ranges)
 	}
-
-	if len(invalidHCUs) > 0 {
-		fmt.Printf("Ignoring %v HCUs as they are invalid\n", invalidHCUs)
+	ids = expandPhysicalIDs(data, ids)
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	if !data.Enabled && token == "" {
+		return ids, nil
 	}
-
-	if hcusTrackerData.Enabled == false {
-		return validHCUs, nil
+	valid, err := t.validateHCUsInfo(data.HCUsInfo)
+	if err != nil {
+		return nil, err
 	}
-
-	result, err := hcuTracker.validateHCUsInfo(hcusTrackerData.HCUsInfo)
-	if err != nil || result != true {
-		return []int{}, fmt.Errorf("HCUs info is invalid, Please reset HCU Tracker.\n")
+	if !valid {
+		return nil, fmt.Errorf("HCU topology changed")
 	}
-
-	var unavailableHCUs []int
-	for _, hcuId := range validHCUs {
-		if hcusTrackerData.HCUsStatus[hcuId].Accessibility == SHARED_ACCESS ||
-			(hcusTrackerData.HCUsStatus[hcuId].Accessibility == EXCLUSIVE_ACCESS &&
-				len(hcusTrackerData.HCUsStatus[hcuId].ContainerIds) == 0) {
-			hcusTrackerData.HCUsStatus[hcuId] = hcu_status_t{
-				UUID:          hcusTrackerData.HCUsStatus[hcuId].UUID,
-				PartitionType: hcusTrackerData.HCUsStatus[hcuId].PartitionType,
-				Accessibility: hcusTrackerData.HCUsStatus[hcuId].Accessibility,
-				ContainerIds:  append(hcusTrackerData.HCUsStatus[hcuId].ContainerIds, containerId),
-			}
-			allocatedHCUs = append(allocatedHCUs, hcuId)
-		} else {
-			unavailableHCUs = append(unavailableHCUs, hcuId)
+	owners, err := reservationOwners(data)
+	if err != nil {
+		return nil, err
+	}
+	if token != "" {
+		if owner, exists := owners[token]; exists && owner != id {
+			return nil, fmt.Errorf("reservation token belongs to another container")
 		}
 	}
-	err = hcuTracker.writeHCUTrackerFile(hcusTrackerData)
-	if err != nil {
-		fmt.Printf("Failed to reserve HCUs %v, Error:%v\n", validHCUs, err)
-		return []int{}, err
+	// Validate every target before modifying any card.
+	for _, idx := range ids {
+		status, ok := data.HCUsStatus[idx]
+		if !ok {
+			return nil, fmt.Errorf("unknown tracker HCU %d", idx)
+		}
+		status = normalizedStatus(status)
+		owns := token != "" && status.Reservations[token] == id
+		legacy := legacyOwners(status)
+		if token == "" {
+			owns = slices.Contains(legacy, id)
+		}
+		if token != "" && slices.Contains(legacy, id) {
+			return nil, fmt.Errorf("container %s has an unscoped legacy reservation on HCU %d", id, idx)
+		}
+		if owner, exists := status.Reservations[token]; exists && owner != id {
+			return nil, fmt.Errorf("reservation token belongs to another container")
+		}
+		if data.Enabled && status.Accessibility == EXCLUSIVE_ACCESS && reservationCount(status) > 0 && !owns {
+			return nil, fmt.Errorf("HCU %d is exclusive and already in use", idx)
+		}
 	}
-
-	if len(allocatedHCUs) > 0 {
-		fmt.Printf("HCUs %v allocated\n", allocatedHCUs)
+	for _, idx := range ids {
+		status := normalizedStatus(data.HCUsStatus[idx])
+		if !slices.Contains(status.ContainerIds, id) {
+			status.ContainerIds = append(status.ContainerIds, id)
+		}
+		if token != "" {
+			status.Reservations[token] = id
+		}
+		data.HCUsStatus[idx] = status
 	}
-	if len(unavailableHCUs) > 0 {
-		fmt.Printf("HCUs %v are exclusive and already in use\n", unavailableHCUs)
-		return []int{}, fmt.Errorf("HCUs %v are exclusive and already in use\n", unavailableHCUs)
+	if err := t.writeHCUTrackerFile(data); err != nil {
+		return nil, err
 	}
-	return allocatedHCUs, nil
+	return ids, nil
 }
 
-func (hcuTracker *hcu_tracker_t) ReleaseHCUs(containerId string) (err error) {
-	removeContainerId := func(containerId string, containerIds []string) ([]string, bool) {
-		for idx, id := range containerIds {
-			if id == containerId {
-				return append(containerIds[:idx], containerIds[idx+1:]...), true
-			}
-		}
-		return containerIds, false
+// ReleaseReservation ignores stale hook tokens. Legacy hooks only remove legacy
+// entries; they cannot release newly tokenized reservations.
+func (t *hcu_tracker_t) ReleaseReservation(id, token string) error {
+	if token == "" {
+		return fmt.Errorf("reservation token is required")
 	}
-
-	lock, err := acquireLock(hcuTracker.hcuTrackerLockFile)
+	return t.release(id, token)
+}
+func (t *hcu_tracker_t) ReleaseHCUs(id string) error { return t.release(id, "") }
+func (t *hcu_tracker_t) release(id, token string) error {
+	lock, err := acquireLock(t.hcuTrackerLockFile)
 	if err != nil {
-		return fmt.Errorf("ReleaseHCUs lock failed: %v", err)
-	}
-
-	defer func() {
-		if lock != nil {
-			_ = lock.Unlock()
-		}
-	}()
-	setupSignalHandler(lock)
-
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("Panic in ReleaseHCUs: %v", r)
-		}
-	}()
-
-	hcuTrackerInitialized, err := hcuTracker.isHCUTrackerInitialized()
-	if err != nil {
-		fmt.Printf("Failed to check if HCU Tracker is initialized, Error:%v\n", err)
 		return err
 	}
-
-	if hcuTrackerInitialized {
-		hcusTrackerData, err := hcuTracker.readHCUTrackerFile()
-		if err != nil {
-			fmt.Printf("Failed to release HCUs used by container %v, Error: %v\n", containerId, err)
-			return err
+	defer lock.Unlock()
+	initialized, err := t.isHCUTrackerInitialized()
+	if err != nil || !initialized {
+		return err
+	}
+	read := t.readHCUTrackerFile
+	if t.readHCUTrackerSnapshot != nil {
+		read = t.readHCUTrackerSnapshot
+	}
+	data, err := read()
+	if err != nil {
+		return err
+	}
+	for idx, status := range data.HCUsStatus {
+		data.HCUsStatus[idx] = releaseStatus(status, id, token)
+	}
+	for bus, status := range data.Detached {
+		status = releaseStatus(status, id, token)
+		if reservationCount(status) == 0 {
+			delete(data.Detached, bus)
+		} else {
+			data.Detached[bus] = status
 		}
-		var releasedHCUs []int
-		for hcuId, _ := range hcusTrackerData.HCUsStatus {
-			containerIds, released := removeContainerId(containerId, hcusTrackerData.HCUsStatus[hcuId].ContainerIds)
-			if released {
-				hcusTrackerData.HCUsStatus[hcuId] = hcu_status_t{
-					UUID:          hcusTrackerData.HCUsStatus[hcuId].UUID,
-					PartitionType: hcusTrackerData.HCUsStatus[hcuId].PartitionType,
-					Accessibility: hcusTrackerData.HCUsStatus[hcuId].Accessibility,
-					ContainerIds:  containerIds,
-				}
-				releasedHCUs = append(releasedHCUs, hcuId)
-			}
-		}
-
-		err = hcuTracker.writeHCUTrackerFile(hcusTrackerData)
-		if err != nil {
-			fmt.Printf("Failed to release HCUs used by container %v, Error: %v\n", containerId, err)
-			return err
-		}
-
-		fmt.Printf("Released HCUs %v used by container %v\n", releasedHCUs, containerId)
 	}
 
-	return nil
-
+	return t.writeHCUTrackerFile(data)
 }
 
 func New() (Interface, error) {
@@ -1006,10 +1009,75 @@ func New() (Interface, error) {
 		hcuTrackerLockFile:      hcuTrackerLockFile,
 		isHCUTrackerInitialized: isHCUTrackerInitialized,
 		initializeHCUTracker:    initializeHCUTracker,
-		parseHCUsList:           parseHCUsList,
 		readHCUTrackerFile:      readHCUTrackerFile,
+		readHCUTrackerSnapshot:  readTrackerSnapshot,
 		writeHCUTrackerFile:     writeHCUTrackerFile,
 		validateHCUsInfo:        validateHCUsInfo,
 	}
 	return hcuTracker, nil
+}
+
+func trackerBootID() string {
+	data, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+// Tokens identify reservation incarnations; container IDs are only display
+// metadata. Two OCI roots may contain the same container ID concurrently.
+func normalizedStatus(status hcu_status_t) hcu_status_t {
+	owners := make(map[string]string, len(status.Reservations)+len(status.ContainerLeases))
+	for token, id := range status.Reservations {
+		owners[token] = id
+	}
+	for id, token := range status.ContainerLeases {
+		owners[token] = id
+	}
+	status.Reservations = owners
+	status.ContainerLeases = nil
+	return status
+}
+func legacyOwners(status hcu_status_t) []string {
+	var result []string
+	for _, id := range status.ContainerIds {
+		tokenized := false
+		for _, owner := range status.Reservations {
+			if owner == id {
+				tokenized = true
+				break
+			}
+		}
+		if !tokenized && !slices.Contains(result, id) {
+			result = append(result, id)
+		}
+	}
+	return result
+}
+func reservationCount(status hcu_status_t) int {
+	status = normalizedStatus(status)
+	return len(status.Reservations) + len(legacyOwners(status))
+}
+
+func releaseStatus(status hcu_status_t, id, token string) hcu_status_t {
+	status = normalizedStatus(status)
+	legacy := legacyOwners(status)
+	if token == "" {
+		legacy = slices.DeleteFunc(legacy, func(v string) bool { return v == id })
+	} else if status.Reservations[token] == id {
+		delete(status.Reservations, token)
+	}
+	status.ContainerIds = legacy
+	tokens := make([]string, 0, len(status.Reservations))
+	for tok := range status.Reservations {
+		tokens = append(tokens, tok)
+	}
+	slices.Sort(tokens)
+	for _, tok := range tokens {
+		if owner := status.Reservations[tok]; !slices.Contains(status.ContainerIds, owner) {
+			status.ContainerIds = append(status.ContainerIds, owner)
+		}
+	}
+	return status
 }

@@ -50,13 +50,12 @@ func CreateSymlinkHook(hcuCDIHookPath string, links []string) Hook {
 	)
 }
 
-func CreateTrackHook(hcuCDIHookPath string, containerId string) Hook {
-	return CreateHcuTrackHook(
-		hcuCDIHookPath,
-		"hcu-tracker",
-		"release",
-		containerId,
-	)
+func CreateTrackHook(path, containerID string, token ...string) Hook {
+	args := []string{"hcu-ctk", "hcu-tracker", "release", containerID}
+	if len(token) > 0 && token[0] != "" {
+		args = append(args, token[0])
+	}
+	return Hook{Lifecycle: cdi.PoststopHook, Path: path, Args: args}
 }
 
 // CreateVHCUReleaseHook creates the poststop hook that releases the dynamic

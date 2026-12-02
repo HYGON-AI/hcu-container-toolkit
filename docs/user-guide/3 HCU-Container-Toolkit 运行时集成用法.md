@@ -17,7 +17,9 @@ systemctl restart docker
 
 #### 3.1.2.1 使用环境变量挂载整卡
 
-通过`-e`设置`HCU_VISIBLE_DEVICES`环境变量，变量值可为节点所有 HCU（all）、单个 HCU（例如 0）、多个 HCU（例如 0,1）。若设置`ROCM_VERSION`环境变量，则默认挂载节点所有 HCU。
+通过`-e`设置`HCU_VISIBLE_DEVICES`环境变量，支持`all`、物理卡索引（例如`0`、`0,1`、`0-3`）、设备 UUID 和 PCI BDF（例如`0000:07:00.0`）。多个选择项以逗号分隔。
+
+容器设置了`ROCM_VERSION`，且未指定整卡或虚拟卡设备变量时，默认请求全部物理卡。整卡与虚拟卡的使用规则参见 3.1.2.6。
 
 - 挂载所有 HCU
 
@@ -35,6 +37,12 @@ docker run -it -e HCU_VISIBLE_DEVICES=0 <IMAGE>
 
 ```bash
 docker run -it -e HCU_VISIBLE_DEVICES=0,1 <IMAGE>
+```
+
+- 按 PCI BDF 挂载整卡
+
+```bash
+docker run -it -e HCU_VISIBLE_DEVICES=0000:07:00.0 <IMAGE>
 ```
 
 #### 3.1.2.2 使用 CDI 方式挂载整卡
@@ -128,7 +136,7 @@ docker run -it -e VHCU_VISIBLE_DEVICES=0,4 <IMAGE>
 > [!TIP]  
 > 该能力要求 root 权限、DTK 驱动版本 ≥ 6.2.26、legacy 运行时模式（默认）。可先执行 `hcu-ctk vhcu check` 自检，参见文档 4 的 4.7 章节
 
-通过`-e`设置`HCU_VHCU_MEM`（必填）和`HCU_VHCU_CORES`（可选）环境变量，由 Toolkit 在容器启动时自动完成虚拟卡的切分与挂载，容器退出后自动销毁。相关环境变量含义如下：
+通过`-e`设置`HCU_VHCU_MEM`和`HCU_VHCU_CORES`环境变量，由 Toolkit 在容器启动时自动完成虚拟卡的切分与挂载，回收时机见下方行为说明。相关环境变量含义如下：
 
 | 变量 | 含义 | 取值 | 必填 |
 | --- | --- | --- | --- |
@@ -156,10 +164,10 @@ docker run -it --rm -e HCU_VHCU_CORES=30 -e HCU_VHCU_MEM=8192 -e HCU_VHCU_DEVICE
 
 行为说明：
 
-- **选卡**：未指定物理卡时，自动选择分配后剩余显存最少的卡；已被 HCU Tracker 标记为独占且正在使用的卡不参与分配。
+- **选卡**：未指定物理卡时，自动选择分配后剩余显存最少的卡，剩余显存相同时选择索引较小的卡。存在整卡预约的卡不参与分配，与该卡为`shared`或`exclusive`无关。
 - **算力换算**：算力占比按`ceil(占比 × 该卡 CU 数 / 100)`换算为虚拟卡 CU 数。
-- **整卡请求**：占比为`100`且显存不小于该卡总容量时，直接挂载整卡，不再创建虚拟卡。
-- **互斥**：上述变量不能与`HCU_VISIBLE_DEVICES`、`NVIDIA_VISIBLE_DEVICES`、`VHCU_VISIBLE_DEVICES`、`MIG_VISIBLE_DEVICES`或 HAMi 模式的 Device Plugin 同时使用，否则容器创建失败。
+- **整卡请求**：通过剩余容量检查后，占比为`100`且显存不小于该卡总容量时，直接挂载整卡，不再创建虚拟卡，仍需通过整卡准入检查。
+- **互斥**：上述变量不能与非空的`HCU_VISIBLE_DEVICES`、`NVIDIA_VISIBLE_DEVICES`、`VHCU_VISIBLE_DEVICES`、`MIG_VISIBLE_DEVICES`或`DOCKER_RESOURCE_*`设备请求同时使用，也不能与 HAMi 模式的 Device Plugin 同时使用，否则容器创建失败。
 - **数量限制**：每个容器最多动态申请一张虚拟卡；每张物理卡最多 4 张虚拟卡（含管理员预切分的实例）。
 - **回收**：Docker 在容器停止时即删除运行实例，虚拟卡随之自动销毁；containerd、Podman 等运行时的回收钩子在容器**删除**时触发，容器仅退出而未删除时虚拟卡会保留（再次启动该容器会复用同一张虚拟卡），执行`--rm`或删除容器后才会回收。无法确认时可执行`hcu-ctk vhcu gc`兜底，参见文档 4 的 4.7 章节。
 
@@ -177,8 +185,32 @@ max-vhcu-per-card = 4           # 每张物理卡的虚拟卡数量上限，取�
 hcu-ctk config --set hcu-container-runtime.vhcu.hysmi-path=/opt/hyhal/bin/hy-smi -i
 ```
 
+`HCU_VHCU_DEVICE`使用`hy-smi virtual --show-device-info`中的物理卡编号，可结合`hcu-ctk vhcu status`的`DEVICE`和`PCI BUS ID`列确认目标卡。
+
 > [!WARNING]  
 > 使用动态切分期间，不要在同一宿主机上并发执行管理员切分命令，或通过 Device Plugin 等其他方式分配同一批虚拟卡，否则可能导致分配冲突。
+
+#### 3.1.2.6 整卡与虚拟卡的使用规则
+
+以下规则适用于通过 HCU Container Runtime 的 legacy 模式创建的容器，Docker、Containerd 和 Podman 的规则相同。
+
+- 父卡存在任意 vHCU 时，整卡请求失败，包括管理员预切分但尚未挂载的实例。存在虚拟卡访问预约或保留的动态归属记录时，也不能申请整卡。
+- 父卡存在整卡预约时，不能动态切分或挂载该卡上的 vHCU。此限制不受 HCU Tracker 启用状态及`shared/exclusive`策略影响。
+- 一次请求多张整卡时，任一选择项无效或任一卡不满足条件，整个请求失败，不保留部分预约。`all`及默认请求全部卡时，不会自动跳过不满足条件的卡。
+- 整卡请求成功后，即使容器内尚未运行计算任务，也会保留整卡预约。因此，默认请求全部卡的容器会阻止其他容器在这些卡上动态切分。需要混合使用时，应显式指定整卡范围；不需要设备时，可设置`HCU_VISIBLE_DEVICES=none`。
+- 整卡和静态 vHCU 挂载也需要通过`hy-smi`检查虚拟卡状态。找不到命令、查询失败或结果无法解析时，容器创建失败；仅在驱动明确不支持`virtual`命令时，允许整卡请求继续。可按 3.1.2.5 配置`hysmi-path`；关闭动态切分开关不会关闭该检查。
+
+使用前可执行以下命令，查看卡的准入状态与虚拟卡资源：
+
+```bash
+hcu-ctk hcu-tracker status
+hcu-ctk vhcu status
+```
+
+整卡环境变量的数字索引按物理卡 PCI BDF 排序；`hcu-tracker`配置命令使用驱动 HCU 枚举编号，可能包含 XCP 分区；`HCU_VHCU_DEVICE`使用`hy-smi`物理卡编号。三者不保证一致。多卡或分区环境应核对 PCI BDF，并优先使用`hcu-ctk hcu-tracker <PCI BDF> shared|exclusive`配置整卡策略。准入与挂载使用同一份 PCI BDF 解析结果。
+
+> [!WARNING]
+> CDI 方式挂载设备不经过上述准入检查，也不登记这些访问预约。不要依赖 HCU Tracker 约束 CDI 容器；同一批物理卡上的 CDI 与 legacy 请求应由外部调度统一分配。动态切分不支持 CDI 模式。
 
 ## 3.2 在 Containerd 容器中挂载 HCU 设备
 
@@ -201,7 +233,7 @@ systemctl restart containerd
 
 #### 3.2.2.1 使用环境变量挂载整卡
 
-通过`-e`设置`HCU_VISIBLE_DEVICES`环境变量，变量值可为节点所有 HCU（all）、单个 HCU（例如 0）、多个 HCU（例如 0,1）。若设置`ROCM_VERSION`环境变量，则默认挂载节点所有 HCU。
+通过`-e`设置`HCU_VISIBLE_DEVICES`环境变量，支持`all`、物理卡索引、索引范围、设备 UUID 和 PCI BDF。容器设置了`ROCM_VERSION`，且未指定整卡或虚拟卡设备变量时，默认请求全部物理卡。选择方式与准入规则参见 3.1.2.1 和 3.1.2.6。
 
 - 挂载所有 HCU
 
@@ -265,7 +297,7 @@ nerdctl run -it --runtime hcu-container-runtime --device hygon.com/hcu=0 --devic
 > [!TIP]  
 > 虚拟卡创建、销毁等操作可参考[开发者社区文档](https://developer.sourcefind.cn/document/9169ef18-c10d-11f0-b077-0242ac150003?id=b782480c-e235-11f0-b9e4-0242ac150003)
 
-通过 `-e` 设置 `VHCU_VISIBLE_DEVICES` 环境变量，变量值可为节点单个 vHCU（例如 `0`）、多个 vHCU（例如 `0,4`）。
+通过 `-e` 设置 `VHCU_VISIBLE_DEVICES` 环境变量，变量值可为节点单个 vHCU（例如 `0`）、多个 vHCU（例如 `0,4`）。挂载条件和共享规则参见 3.1.2.4。
 
 - 挂载单个 vHCU
 
@@ -310,7 +342,7 @@ hcu-ctk runtime configure --runtime=podman --set-as-default
 
 #### 3.3.2.1 使用环境变量挂载整卡
 
-通过`-e`设置`HCU_VISIBLE_DEVICES`环境变量，变量值可为节点所有 HCU（all）、单个 HCU（例如 0）、多个 HCU（例如 0,1）。若设置`ROCM_VERSION`环境变量，则默认挂载节点所有 HCU。
+通过`-e`设置`HCU_VISIBLE_DEVICES`环境变量，支持`all`、物理卡索引、索引范围、设备 UUID 和 PCI BDF。容器设置了`ROCM_VERSION`，且未指定整卡或虚拟卡设备变量时，默认请求全部物理卡。选择方式与准入规则参见 3.1.2.1 和 3.1.2.6。
 
 - 挂载所有 HCU
 
@@ -372,7 +404,7 @@ podman run -it --device hygon.com/hcu=0 --device hygon.com/hcu=1 <IMAGE>
 > [!TIP]  
 > 虚拟卡创建、销毁等操作可参考[开发者社区文档](https://developer.sourcefind.cn/document/9169ef18-c10d-11f0-b077-0242ac150003?id=b782480c-e235-11f0-b9e4-0242ac150003)
 
-通过 `-e` 设置 `VHCU_VISIBLE_DEVICES` 环境变量，变量值可为节点单个 vHCU（例如 `0`）、多个 vHCU（例如 `0,4`）。
+通过 `-e` 设置 `VHCU_VISIBLE_DEVICES` 环境变量，变量值可为节点单个 vHCU（例如 `0`）、多个 vHCU（例如 `0,4`）。挂载条件和共享规则参见 3.1.2.4。
 
 - 挂载单个 vHCU
 

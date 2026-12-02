@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"hcu-container-toolkit/cmd/hcu-ctk/vhcu/common"
+	"hcu-container-toolkit/internal/config"
+	"hcu-container-toolkit/internal/inventory"
 	"hcu-container-toolkit/internal/logger"
 	internalvhcu "hcu-container-toolkit/internal/vhcu"
 
@@ -53,6 +55,18 @@ func validateGenOptions(c *cli.Context) error {
 }
 
 func performAction(c *cli.Context, logger logger.Interface) error {
+	cfg, err := config.GetConfig()
+	if err != nil {
+		return err
+	}
+	snapshot, err := inventory.Inspect(cfg)
+	if err != nil {
+		return err
+	}
+	if err := snapshot.Print(c.App.Writer); err != nil {
+		return err
+	}
+
 	manager, err := common.NewManager(logger)
 	if err != nil {
 		return fmt.Errorf("Failed to create vhcu manager, Error: %v", err)
@@ -68,7 +82,8 @@ func performAction(c *cli.Context, logger logger.Interface) error {
 		return fmt.Errorf("Failed to list vhcu states, Error: %v", err)
 	}
 
-	// Toolkit-managed vdev count per card.
+	// Toolkit-managed vdev count per card. Unresolved creating/pending records
+	// have no assigned vdev and are reported through inventory instead.
 	owned := make(map[int]int)
 	for _, st := range states {
 		if st.VdevIndex >= 0 {
@@ -101,7 +116,13 @@ func performAction(c *cli.Context, logger logger.Interface) error {
 		}
 	}
 	fmt.Fprintln(c.App.Writer, strings.Repeat("-", 140))
-	fmt.Fprintf(c.App.Writer, "Toolkit-managed dynamic vHCUs: %d\n", len(states))
+	dynamicCount := 0
+	for _, st := range states {
+		if st.VdevIndex >= 0 {
+			dynamicCount++
+		}
+	}
+	fmt.Fprintf(c.App.Writer, "Toolkit-managed dynamic vHCUs: %d\n", dynamicCount)
 	// Iterate devices in index order: a map range would make the output of
 	// two identical runs differ and break snapshot-style comparison.
 	devices := make([]int, 0, len(owned))

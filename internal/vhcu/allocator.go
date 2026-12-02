@@ -6,18 +6,12 @@
 package vhcu
 
 import (
-	"encoding/json"
 	"fmt"
-	"os"
+	"hcu-container-toolkit/internal/admission"
 	"sort"
 	"strconv"
 	"strings"
 )
-
-// hcuTrackerFile mirrors internal/hcu-tracker's on-disk state. Read directly
-// (fail-open) to exclude cards that the tracker has made exclusive-and-busy;
-// a missing or unreadable tracker file simply means no exclusions.
-const hcuTrackerFile = "/var/log/hcu-tracker.json"
 
 // CardView is the merged capacity view of one physical card: the driver's
 // remaining amounts (authoritative), the used vdev slots, and the tracker
@@ -50,8 +44,10 @@ type Selection struct {
 //     but never causes over-allocation);
 //   - vdev slot usage comes from --show-vdevice-info (includes pre-splits).
 type Allocator struct {
-	backend    Backend
-	maxPerCard int
+	backend        Backend
+	maxPerCard     int
+	admissionStore *admission.Store
+	legacyOccupied func() (map[string]bool, error)
 }
 
 // NewAllocator creates an Allocator with the given per-card slot limit.
@@ -66,7 +62,28 @@ func (a *Allocator) Views() ([]CardView, error) {
 		return nil, fmt.Errorf("failed to list physical devices: %v", err)
 	}
 
-	excluded := excludedByTracker()
+	occupied := map[string]bool{}
+	if a.legacyOccupied != nil {
+		var err error
+		occupied, err = a.legacyOccupied()
+		if err != nil {
+			return nil, fmt.Errorf("cannot read tracker occupancy: %w", err)
+		}
+	}
+	if occupied == nil {
+		occupied = map[string]bool{}
+	}
+	if a.admissionStore != nil {
+		leases, err := a.admissionStore.Leases()
+		if err != nil {
+			return nil, err
+		}
+		for _, l := range leases {
+			for _, bus := range l.BusIDs {
+				occupied[bus] = true
+			}
+		}
+	}
 
 	views := make([]CardView, 0, len(devices))
 	for _, dev := range devices {
@@ -89,9 +106,12 @@ func (a *Allocator) Views() ([]CardView, error) {
 			Remaining: rem,
 			UsedSlots: usedSlots,
 		}
-		if reason, ok := excluded[dev.Index]; ok {
+		if a.admissionStore != nil && dev.BusID == "" {
+			return nil, fmt.Errorf("cannot identify physical device %d", dev.Index)
+		}
+		if occupied[dev.BusID] {
 			view.Excluded = true
-			view.ExcludedReason = reason
+			view.ExcludedReason = "physical device has a whole-card reservation"
 		}
 		views = append(views, view)
 	}
@@ -193,44 +213,6 @@ func resolveDeviceFilter(device string, views []CardView) (int, error) {
 		return Unset, fmt.Errorf("device %s not found", device)
 	}
 	return Unset, fmt.Errorf("invalid physical device index %q: expected a single non-negative integer", device)
-}
-
-// trackerStatus is the subset of internal/hcu-tracker's state file needed to
-// keep dynamic splits away from exclusive / whole-card-occupied devices.
-type trackerStatus struct {
-	Enabled    bool `json:"enabled"`
-	HCUsStatus map[string]struct {
-		Accessibility int      `json:"accessibility"`
-		ContainerIds  []string `json:"containerIds"`
-	} `json:"hcusStatus"`
-}
-
-// excludedByTracker returns device indices that must not host dynamic vHCU
-// splits, with a human-readable reason. Fail-open on any read/parse error.
-func excludedByTracker() map[int]string {
-	data, err := os.ReadFile(hcuTrackerFile)
-	if err != nil {
-		return nil
-	}
-	var tracker trackerStatus
-	if err := json.Unmarshal(data, &tracker); err != nil {
-		return nil
-	}
-	if !tracker.Enabled {
-		return nil
-	}
-	// EXCLUSIVE_ACCESS == 1 in internal/hcu-tracker.
-	excluded := make(map[int]string)
-	for id, status := range tracker.HCUsStatus {
-		idx, err := strconv.Atoi(id)
-		if err != nil {
-			continue
-		}
-		if status.Accessibility == 1 && len(status.ContainerIds) > 0 {
-			excluded[idx] = "exclusive device in use by the HCU tracker"
-		}
-	}
-	return excluded
 }
 
 // SortViews orders card views by device index (used by status output).

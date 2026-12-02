@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"hcu-container-toolkit/internal/admission"
 	"hcu-container-toolkit/internal/config"
 	"hcu-container-toolkit/internal/config/image"
 	"hcu-container-toolkit/internal/info"
@@ -36,7 +38,7 @@ import (
 //     circuit) without any change;
 //   - CDI mode is rejected loudly: a static, install-time-generated CDI spec
 //     cannot express a vdev index that only exists at container-create time.
-func newVHCUModifier(logger logger.Interface, cfg *config.Config, rawSpec *specs.Spec, containerId string, runtimeCommand []string) (oci.SpecModifier, func() error, error) {
+func newVHCUModifier(logger logger.Interface, cfg *config.Config, rawSpec *specs.Spec, containerId string, runtimeCommand []string, transactions ...*admission.Transaction) (oci.SpecModifier, func() error, error) {
 	env := func(key string) string {
 		if rawSpec == nil || rawSpec.Process == nil {
 			return ""
@@ -56,6 +58,14 @@ func newVHCUModifier(logger logger.Interface, cfg *config.Config, rawSpec *specs
 	if req == nil {
 		// No dynamic split requested: legacy paths stay untouched.
 		return nil, nil, nil
+	}
+	for _, kv := range rawSpec.Process.Env {
+		if strings.HasPrefix(kv, "DOCKER_RESOURCE_") {
+			parts := strings.SplitN(kv, "=", 2)
+			if len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
+				return nil, nil, fmt.Errorf("dynamic vHCU requests cannot be combined with %s", parts[0])
+			}
+		}
 	}
 
 	if !cfg.HCUContainerRuntimeConfig.VHCU.Enabled {
@@ -94,7 +104,12 @@ func newVHCUModifier(logger logger.Interface, cfg *config.Config, rawSpec *specs
 	}
 
 	req.RuntimeCommand = append([]string(nil), runtimeCommand...)
-	alloc, err := manager.Allocate(containerId, req)
+	var alloc *vhcu.Allocation
+	if len(transactions) > 0 {
+		alloc, err = manager.AllocateInTransaction(transactions[0], containerId, req)
+	} else {
+		alloc, err = manager.Allocate(containerId, req)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -102,6 +117,9 @@ func newVHCUModifier(logger logger.Interface, cfg *config.Config, rawSpec *specs
 	cleanup := func() error {
 		if alloc.Reused || alloc.FullCard {
 			return nil
+		}
+		if len(transactions) > 0 && transactions[0].Valid() {
+			return manager.ReleaseAllocationInTransaction(transactions[0], containerId, alloc.AllocationID)
 		}
 		return manager.ReleaseAllocation(containerId, alloc.AllocationID)
 	}

@@ -7,7 +7,8 @@ package status
 
 import (
 	"fmt"
-	hcuTracker "hcu-container-toolkit/internal/hcu-tracker"
+	"hcu-container-toolkit/internal/config"
+	"hcu-container-toolkit/internal/inventory"
 	"os/user"
 
 	"hcu-container-toolkit/internal/logger"
@@ -51,15 +52,13 @@ func validateGenOptions(c *cli.Context) error {
 }
 
 func performAction(c *cli.Context) error {
-	hcuTracker, err := hcuTracker.New()
+	cfg, err := config.GetConfig()
 	if err != nil {
-		return fmt.Errorf("Failed to create HCU tracker, Error: %v", err)
+		return err
 	}
-
-	err = hcuTracker.ShowStatus()
+	snapshot, err := inventory.Inspect(cfg)
 	if err != nil {
-		return fmt.Errorf("Failed to show HCUs status, Error: %v", err)
+		return err
 	}
-
-	return nil
+	return snapshot.Print(c.App.Writer)
 }

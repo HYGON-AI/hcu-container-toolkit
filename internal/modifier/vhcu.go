@@ -97,7 +97,7 @@ func sameArgs(a, b []string) bool {
 
 // ApplyVHCUEnv writes the allocation outcome into the spec's process env:
 //   - vdev case: VHCU_VISIBLE_DEVICES is set to exactly one vdev index;
-//   - full-card case: HCU_VISIBLE_DEVICES is set to the physical device index.
+//   - full-card case: HCU_VISIBLE_DEVICES carries the resolved physical BDF.
 //
 // It is exported because the runtime factory must apply it to the raw spec
 // BEFORE snapshotting image.DTK (the image reads env once at construction).
@@ -110,7 +110,10 @@ func ApplyVHCUEnv(spec *specs.Spec, alloc *vhcu.Allocation) error {
 	}
 
 	if alloc.FullCard {
-		index := strconv.Itoa(alloc.DeviceIndex)
+		index := alloc.PciBusID
+		if index == "" {
+			index = strconv.Itoa(alloc.DeviceIndex)
+		}
 		if existing := getenv(spec, image.EnvVarHCUVisibleDevices); existing != "" && existing != index {
 			// ParseRequest rejected this combination up front; reaching here
 			// means an internal ordering bug.

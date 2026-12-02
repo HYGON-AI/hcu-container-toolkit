@@ -216,10 +216,10 @@ hcu-ctk config default -o /etc/hcu-container-runtime/config.toml
 
 ## 4.4 HCU 可访问性配置
 
-HCU Tracker 可自行维护 HCU 状态及容器对 HCU 的可访问性配置。默认情况下 HCU Tracker 是 disable 状态，用户可自行配置启用。
+HCU Tracker 用于配置整卡共享或独占策略，并查看整卡预约、虚拟卡及其访问预约。默认处于 disabled 状态，启用后才执行整卡独占限制。
 
 > [!TIP]  
-> 目前支持通过`--gpus`和`-e HCU_VISIBLE_DEVICES`方式启动的容器
+> 适用于 legacy 模式下通过`HCU_VISIBLE_DEVICES`、`NVIDIA_VISIBLE_DEVICES`、`--gpus`和`DOCKER_RESOURCE_*`请求的整卡，包括镜像默认请求全部卡的情况。整卡与虚拟卡互斥检查不受 Tracker 开关影响；CDI 方式不受此准入机制约束。
 
 ### 4.4.1 启用/禁用 HCU Tracker
 
@@ -232,47 +232,98 @@ hcu-ctk hcu-tracker enable
 hcu-ctk hcu-tracker disable
 ```
 
+禁用后不再执行`exclusive`限制，但保留策略和访问预约，仍会阻止整卡与同卡 vHCU 混用。启用、禁用和以下管理命令均应以 root 身份执行。
+
 ### 4.4.2 查看 HCU Tracker Status
 
-在 HCU Tracker 功能启用后，可通过 status 查询 HCU 可访问性及对应容器的情况。
+无论 HCU Tracker 是否启用，均可通过 status 查看按 PCI BDF 汇总的准入状态。示例中卡 0 空闲，卡 1 存在管理员预切分且尚未挂载的 vHCU：
 
 ```bash
-hcu-ctk hcu-tracker status
-------------------------------------------------------------------------------------------------------------------------
-HCU Id    UUID                     Accessibility       Container Ids                                                    
-------------------------------------------------------------------------------------------------------------------------
-0         0x7100F95F9B3230E1       Shared              b3277bc4c47b550d91ab97f40aa66e881a32e031a988d1443997ab3aea3fafa2 
-1         0x7100F95F9B102101       Shared              None 
+$ hcu-ctk hcu-tracker status
+Admission inventory (advisory snapshot); whole-card policy enabled=true
+pci=0000:07:00.0 driver=0 present=true detached=false policy=exclusive new-whole-card=eligible subject to admission recheck
+pci=0000:0a:00.0 driver=1 present=true detached=false policy=shared new-whole-card=denied: driver vHCU instances exist
+  vdev=0 source=external tenants=0
 ```
+
+主要字段含义如下：
+
+| 字段 | 含义 |
+| --- | --- |
+| `whole-card policy enabled` | 是否启用整卡独占策略 |
+| `pci` / `driver` | 物理卡 PCI BDF / `hy-smi`物理卡编号；编号无法确认时为`-1` |
+| `present` / `detached` | 是否检测到物理卡 / Tracker 是否保留该缺失卡的预约 |
+| `policy` | 已配置的整卡策略，`shared`或`exclusive`；Tracker 禁用时不执行独占限制 |
+| `new-whole-card` | 新整卡请求是否满足当前快照条件；`denied`后列出拒绝原因 |
+| `whole owner` / `tracker-only owner` / `legacy whole owner` | 整卡访问预约 / 仅 Tracker 中存在的预约 / 旧版无 token 预约 |
+| `dynamic owner` | 动态分配归属容器，以及阶段、分配标识和最近错误 |
+| `vdev` / `tenants` | 虚拟卡编号 / 该虚拟卡的访问预约数 |
+| `source` | `external`为未匹配动态归属记录的驱动实例；`dynamic-record`为匹配配置身份的动态实例；`unverified-dynamic-record`为归属身份未确认；`absent-or-unknown`为只有访问预约、未确认驱动实例 |
+| `access owner` | 虚拟卡访问容器；访问预约不授予销毁虚拟卡的权限 |
+| `status` / `reason` | 单条虚拟卡访问预约的检查结果及原因，见下文 |
+| `scope` / `token` | 预约所属 OCI 运行时查询命令及预约标识，用于区分运行时范围和预约实例 |
+
+`eligible subject to admission recheck`仅表示当前快照未发现阻止整卡申请的条件，创建容器时仍会重新检查。`UNKNOWN`表示某项状态读取失败，命令以非零状态退出；应先处理对应错误，不能将其视为空闲。
+
+虚拟卡访问预约中，`authorized`表示与 active 动态归属记录匹配，`shared`表示管理员预切分实例共享，`unauthorized-tenant`表示容器 ID 或 OCI 运行时范围与动态归属者不同；`blocked`表示动态记录不为 active，`unverified`表示实例、身份或归属无法确认。这些标记仅用于排查，不会自动中断已有容器或撤销预约。升级前遗留的越权访问，应先停止并删除对应访问容器，再清理残留预约。
+
+status 不会初始化或重置 Tracker 记录。`hcu-ctk vhcu status`也输出此准入视图，并在其后补充容量和虚拟卡数量。
 
 ### 4.4.3 调整容器对 HCU 的访问权限
 
 HCU Tracker 中 HCU 的可访问性有两种：
 
-- `shared` 表示 HCU 可以同时被多个容器访问。默认情况下，所有 HCU 都被授予 shared 访问权限，以符合 Docker 的默认行为。
-- `exclusive` 表示 HCU 在任何时刻最多只能被一个容器访问。
+- `shared` 表示允许多个整卡容器同时访问。默认情况下，所有 HCU 均为 shared。
+- `exclusive` 表示启用 HCU Tracker 后，一张物理卡同时最多保留一个整卡访问预约。
 
-可通过如下命令调整权限。
+上述策略只限制整卡预约，不限制一张卡可以切分出的 vHCU 数量。管理员预切分的实例允许共享；动态实例仅允许归属容器在同一 OCI 运行时范围内访问，且记录为`active`、父卡及配置身份一致，参见文档 3 的 3.1.2.4。
+
+无论策略为何，只要父卡存在 vHCU、虚拟访问预约或保留的动态归属记录，就不能新申请整卡；反之，整卡预约也会阻止该卡动态切分和静态 vHCU 挂载。
+
+选择项支持 HCU 枚举编号、编号范围、设备 UUID、完整 PCI BDF 和`all`，多个选择项以逗号分隔。同一物理卡的 XCP 分区会一并调整，策略按父卡 PCI BDF 保存。该命令的编号与`HCU_VISIBLE_DEVICES`物理卡索引、`HCU_VHCU_DEVICE`编号不保证一致，参见文档 3 的 3.1.2.6。
+
+可先通过`status`确认目标卡的`pci`字段，再按 PCI BDF 调整权限。策略需要启用 HCU Tracker 才生效。
 
 ```bash
 # 调整多个 HCU 为 exclusive 权限
 # 若 HCU 此时已被多个容器使用，则配置失败
 hcu-ctk hcu-tracker 0-3 exclusive
 
+# 按 PCI BDF 调整整张物理卡（包括该卡所有 XCP 分区）
+hcu-ctk hcu-tracker 0000:07:00.0 exclusive
+
 # 调整单个 HCU 为 exclusive 权限
 hcu-ctk hcu-tracker 4 exclusive
 
 # 调整所有 HCU 为 shared 权限
 hcu-ctk hcu-tracker all shared
+
+# 查看策略和当前预约
+hcu-ctk hcu-tracker status
 ```
 
 ### 4.4.4 重置 HCU Tracker
 
-在 HCU 进行虚拟化操作后，应重置 HCU Tracker。
+卡的枚举编号变化时，Tracker 按 PCI BDF 保留策略与预约，缺失卡的预约保留为 detached，无需在每次虚拟化操作后重置。
+
+确需重建 Tracker 状态时，先删除相关容器并清理残留访问预约，再执行 reset。存在活动或 detached 预约时，reset 会失败，不能用它强制清除占用。
 
 ```bash
 hcu-ctk hcu-tracker reset
 ```
+
+### 4.4.5 回收残留访问预约
+
+正常删除容器时，回收钩子自动释放本次整卡或虚拟卡访问预约；钩子异常时，可执行以下命令：
+
+```bash
+hcu-ctk hcu-tracker gc
+hcu-ctk hcu-tracker status
+```
+
+gc 仅在预约超过 2 分钟保护期、创建进程已退出，且记录的 OCI 运行时连续两次确认容器不存在时释放预约。容器仍存在（包括已停止但未删除）、查询失败或无法确认创建进程时，保留预约并输出`Preserved`及原因。
+
+该命令只清理访问预约，不销毁 vHCU。若仍有动态分配记录，可继续按 4.7.5 执行`hcu-ctk vhcu gc`；不要通过删除状态文件或`/etc/vdev`配置来清理占用。
 
 ## 4.5 Docker 容器中文件读写权限调整
 
@@ -351,24 +402,27 @@ Result: OK
 
 ### 4.7.2 vhcu status
 
-展示每张物理卡的总容量、剩余容量、虚拟卡槽位占用，以及 Toolkit 当前管理的虚拟卡数量。
+先展示与`hcu-tracker status`相同的准入视图（字段见 4.4.2），再展示每张物理卡的总容量、剩余容量、虚拟卡槽位占用，以及 Toolkit 当前管理的虚拟卡数量。以下为空闲卡示例：
 
 ```bash
 $ hcu-ctk vhcu status
+Admission inventory (advisory snapshot); whole-card policy enabled=false
+pci=0000:81:00.0 driver=0 present=true detached=false policy=shared new-whole-card=eligible subject to admission recheck
 ------------------------------------------------------------------------------------------------------------------------------------------
 DEVICE  PCI BUS ID           TOTAL CU    TOTAL (MiB)  REMAIN CU     REMAIN (MiB)  SLOTS      SOURCE
 ------------------------------------------------------------------------------------------------------------------------------------------
-0       0000:81:00.0         120         65520        90            57344         1/4        driver
+0       0000:81:00.0         120         65520        120           65520         0/4        driver
 ------------------------------------------------------------------------------------------------------------------------------------------
-Toolkit-managed dynamic vHCUs: 1
-  device 0: 1
+Toolkit-managed dynamic vHCUs: 0
 ```
 
-其中 SOURCE 列为`driver`时，剩余容量直接来自驱动；为`derived`时表示驱动未提供剩余量，由 Toolkit 依据总容量与已用量推算得出。
+其中 SOURCE 列为`driver`时，剩余容量直接来自驱动；为`derived`时表示驱动未提供剩余量，由 Toolkit 依据总容量与已用量推算得出。`SLOTS`包含管理员预切分的实例；显示`(excluded)`时，下一行给出该卡不能参与动态分配的原因。
+
+`Toolkit-managed dynamic vHCUs`只统计已有虚拟卡编号的动态记录，不包含预切分实例和未确认编号的记录。完整阶段与异常信息应结合`vhcu list/show`查看。
 
 ### 4.7.3 vhcu list
 
-列出当前所有动态切分的归属记录，包括归属容器、状态（active、pending、releasing）、所在物理卡、虚拟卡编号及资源配置。
+列出当前所有动态切分的归属记录，包括归属容器、阶段（creating、active、pending、releasing）、所在物理卡、虚拟卡编号及资源配置。`CORES`为请求的算力百分比，`MEM (MiB)`为请求显存，`VDEV`为`-`表示尚未确认虚拟卡编号。
 
 ```bash
 $ hcu-ctk vhcu list
@@ -381,32 +435,57 @@ a4e19862b4e2       active      0         0         0000:81:00.0         30      
 
 ### 4.7.4 vhcu show
 
-查看指定容器的虚拟卡归属详情，输出为 JSON，包含状态、物理卡/虚拟卡编号、资源配置及最近错误信息等。
+查看指定容器的虚拟卡归属详情，输出为 JSON，包含`phase`、物理卡/虚拟卡编号、资源配置及`lastError`等字段。参数必须为完整容器 ID，不支持容器名称或短 ID。
 
 ```bash
 $ hcu-ctk vhcu show a4e19862b4e2a1b04a1f793f346d0411f4a0a3857578c526a25ac6c858168fd8
-{
-  "ContainerID": "a4e19862b4e2a1b04a1f793f346d0411f4a0a3857578c526a25ac6c858168fd8",
-  "Phase": "active",
-  "DeviceIndex": 0,
-  "VdevIndex": 0,
-  "PciBusID": "0000:81:00.0",
-  "Cores": 30,
-  "MemMiB": 8192,
-  ...
-}
 ```
+
+Docker 可先通过`docker inspect --format '{{.Id}}' <CONTAINER>`获取完整 ID。`creating`表示分配尚未完成，`pending`表示分配结果或归属无法确认，需要人工核查；`releasing`表示回收尚未完成。
 
 ### 4.7.5 vhcu gc
 
-兜底回收已停止容器的虚拟卡。容器正常退出时会自动销毁对应虚拟卡，无需手动执行；若有宿主机频繁重启等异常场景，建议通过 systemd timer 定期运行。
+兜底回收已停止或不存在容器的动态虚拟卡。正常回收由运行时删除实例时触发的钩子完成，Docker、Containerd 和 Podman 的差异见文档 3 的 3.1.2.5。当前未内置周期回收任务，有需要时可自行通过 systemd timer 定期执行。
 
 ```bash
 $ hcu-ctk vhcu gc
 No dynamic vHCU to reclaim
 ```
 
-每次自动回收的结果（成功或失败原因）都记录在`/var/log/hcu-container-toolkit-vhcu.log`。若容器退出后虚拟卡未被回收，可先查看该日志：无记录表示回收钩子未被执行，有`failed`记录则按记录中的错误处理。
+回收钩子的执行结果记录在`/var/log/hcu-container-toolkit-vhcu.log`。若虚拟卡未回收，先查看该日志，再通过`vhcu show <完整容器 ID>`查看阶段与错误；没有日志时，检查运行时日志和钩子是否执行。
+
+若 vHCU 仍有其他容器的访问预约（例如升级前遗留的访问），回收会失败并保留资源。先删除这些访问容器，必要时按 4.4.5 清理残留访问预约，再重试`vhcu gc`。状态无法确认、配置身份不匹配或存在`pending`记录时，不会强制销毁；命令会输出保留项并以非零状态退出。保留记录的处理步骤见 4.7.6。
 
 > [!WARNING]  
 > gc 仅回收 Toolkit 有归属记录的虚拟卡。驱动中存在但无归属记录的虚拟卡（可能为管理员预切分的实例）只会输出告警，不会被销毁。
+
+### 4.7.6 vhcu resolve
+
+用于处理 gc 保留的异常归属记录。以 root 身份操作，先停止并删除归属容器及相关访问容器，再核查记录和资源状态：
+
+```bash
+hcu-ctk vhcu show <CONTAINER_ID>
+hcu-ctk hcu-tracker status
+hcu-ctk hcu-tracker gc
+```
+
+resolve 要求原 OCI 运行时确认归属容器已不存在、创建进程已退出，且相关访问预约已释放。容器仅停止但未删除、运行时或驱动查询失败、创建进程身份无法确认时，保留记录。
+
+- 实例已不存在：使用`--forget`清理归属记录。虚拟卡编号未确认时，要求父卡上已无 vHCU；父卡身份也未知时，要求全部卡上已无 vHCU。已记录的父卡无法检测到时，不能视为实例已不存在。
+- 原实例仍存在且身份可核对：使用`--vdev N`将记录转为`releasing`，再通过`vhcu gc`回收。必须匹配原父卡、主机启动标识、配置身份和资源，且不存在冲突归属。不能仅凭编号认领实例；原身份缺失、编号被复用或配置已替换时，此方式会被拒绝，需先按驱动管理流程核查和处理相关实例，再重新判断能否`--forget`。
+
+两种操作默认只预览，输出 JSON 中的`applied`为`false`。确认操作目标后，将`confirmation`值填入`--confirm`，使用相同操作再次执行。记录变化或操作不同会使确认标识失效；执行时仍会重新检查实时状态。所有选项应放在容器 ID 前。
+
+```bash
+# 预览清理已无实例的归属记录
+hcu-ctk vhcu resolve --forget <CONTAINER_ID>
+# 使用上一步输出的 confirmation 确认执行
+hcu-ctk vhcu resolve --forget --confirm <CONFIRMATION> <CONTAINER_ID>
+
+# 或：预览恢复原实例的回收流程
+hcu-ctk vhcu resolve --vdev 7 <CONTAINER_ID>
+hcu-ctk vhcu resolve --vdev 7 --confirm <CONFIRMATION> <CONTAINER_ID>
+hcu-ctk vhcu gc
+```
+
+resolve 本身不创建或销毁 vHCU，也不修改或删除`/etc/vdev`配置；`--forget`只删除归属记录，`--vdev`保留原分配标识供后续安全回收。不要通过直接修改状态文件绕过检查。

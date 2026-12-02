@@ -135,16 +135,19 @@ func NewCommonHCUDiscoverer(logger logger.Interface, hcuCDIHookPath string, driv
 			image.EnvVarMIGVisibleDevices)
 	}
 
-	if len(hcuDevices) > 0 {
+	if len(hcuDevices) > 0 && hcuDevices != "void" && hcuDevices != "none" {
 		if len(migDevices) > 0 {
 			return nil, fmt.Errorf(
 				"%s and %s cannot be set at the same time",
 				image.EnvVarHCUVisibleDevices,
 				image.EnvVarMIGVisibleDevices)
 		}
-		trackHook = CreateTrackHook(hcuCDIHookPath, containerImage.ContainerId)
+		trackHook = CreateTrackHook(hcuCDIHookPath, containerImage.ContainerId, containerImage.ReservationToken)
 	}
 
+	if containerImage.ReservationToken != "" {
+		trackHook = CreateTrackHook(hcuCDIHookPath, containerImage.ContainerId, containerImage.ReservationToken)
+	}
 	var strategyMount Discover
 
 	if len(devicePluginMode) > 0 {
