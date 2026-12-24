@@ -666,7 +666,7 @@ Allocatable:
 将启用动态切分模式的节点添加上标签。
 
 ```bash
-kubectl label no <MIG_NODE> hcu=on
+kubectl label no <HAMI_NODE> hcu=on
 ```
 
 该模式的编排文件内容如下。
