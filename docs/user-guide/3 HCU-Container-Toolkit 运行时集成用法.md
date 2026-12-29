@@ -167,7 +167,7 @@ docker run -it --rm -e HCU_VHCU_CORES=30 -e HCU_VHCU_MEM=8192 -e HCU_VHCU_DEVICE
 - **选卡**：未指定物理卡时，自动选择分配后剩余显存最少的卡，剩余显存相同时选择索引较小的卡。存在整卡预约的卡不参与分配，与该卡为`shared`或`exclusive`无关。
 - **算力换算**：算力占比按`ceil(占比 × 该卡 CU 数 / 100)`换算为虚拟卡 CU 数。
 - **整卡请求**：通过剩余容量检查后，占比为`100`且显存不小于该卡总容量时，直接挂载整卡，不再创建虚拟卡，仍需通过整卡准入检查。
-- **互斥**：上述变量不能与非空的`HCU_VISIBLE_DEVICES`、`NVIDIA_VISIBLE_DEVICES`、`VHCU_VISIBLE_DEVICES`、`MIG_VISIBLE_DEVICES`或`DOCKER_RESOURCE_*`设备请求同时使用，也不能与 HAMi 模式的 Device Plugin 同时使用，否则容器创建失败。
+- **互斥**：上述变量不能与非空的`HCU_VISIBLE_DEVICES`、`NVIDIA_VISIBLE_DEVICES`、`VHCU_VISIBLE_DEVICES`、`MIG_VISIBLE_DEVICES`或`swarm-resource`指定的设备请求（默认`DOCKER_RESOURCE_HCU`）同时使用，也不能与 HAMi 模式的 Device Plugin 同时使用，否则容器创建失败。
 - **数量限制**：每个容器最多动态申请一张虚拟卡；每张物理卡最多 4 张虚拟卡（含管理员预切分的实例）。
 - **回收**：Docker 在容器停止时即删除运行实例，虚拟卡随之自动销毁；containerd、Podman 等运行时的回收钩子在容器**删除**时触发，容器仅退出而未删除时虚拟卡会保留（再次启动该容器会复用同一张虚拟卡），执行`--rm`或删除容器后才会回收。无法确认时可执行`hcu-ctk vhcu gc`兜底，参见文档 4 的 4.7 章节。
 
@@ -666,7 +666,7 @@ Allocatable:
 将启用动态切分模式的节点添加上标签。
 
 ```bash
-kubectl label no <MIG_NODE> hcu=on
+kubectl label no <HAMI_NODE> hcu=on
 ```
 
 该模式的编排文件内容如下。

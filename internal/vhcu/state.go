@@ -29,6 +29,7 @@ const (
 // The file name is <containerID>.json under the state dir; it is the single
 // source of truth for "which container owns this vdev".
 type State struct {
+	Generation       uint64    `json:"generation,omitempty"`
 	ContainerID      string    `json:"containerID"`
 	Phase            string    `json:"phase"`
 	DeviceIndex      int       `json:"deviceIndex"`
@@ -178,7 +179,10 @@ func (s *StateStore) List() ([]*State, error) {
 		if err != nil {
 			return nil, err
 		}
-		states = append(states, st)
+		// A poststop hook can delete the record between ReadDir and Load.
+		if st != nil {
+			states = append(states, st)
+		}
 	}
 	return states, nil
 }

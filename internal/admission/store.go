@@ -33,6 +33,7 @@ type VirtualDevice struct {
 }
 
 type Lease struct {
+	Generation     uint64          `json:"generation,omitempty"` // Incremented on each create replay.
 	VirtualDevices []VirtualDevice `json:"virtualDevices,omitempty"`
 	Token          string          `json:"token"`
 	ContainerID    string          `json:"containerID"`
@@ -241,6 +242,32 @@ func (tx *Transaction) Release(id, token string) error {
 	}
 	return tx.save(out)
 }
+
+// ReleaseVirtual removes just the destroyed instance. Other devices in the
+// same lease retain their reservation and original poststop token.
+func (tx *Transaction) ReleaseVirtual(id, token string, device VirtualDevice) error {
+	leases, err := tx.Leases()
+	if err != nil {
+		return err
+	}
+	for i := range leases {
+		l := &leases[i]
+		if l.Token != token || l.ContainerID != id {
+			continue
+		}
+		idx := slices.Index(l.VirtualDevices, device)
+		if idx < 0 {
+			return fmt.Errorf("virtual lease identity changed for vHCU %d", device.Index)
+		}
+		l.VirtualDevices = slices.Delete(l.VirtualDevices, idx, idx+1)
+		if len(l.VirtualDevices) == 0 && len(l.BusIDs) == 0 {
+			leases = slices.Delete(leases, i, i+1)
+		}
+		return tx.save(leases)
+	}
+	return nil
+}
+
 func Occupied(leases []Lease, bus string) bool {
 	for _, l := range leases {
 		if slices.Contains(l.BusIDs, bus) {

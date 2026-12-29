@@ -37,6 +37,7 @@ const defaultRetryDelay = 100 * time.Millisecond
 
 // Allocation is the result of a dynamic vHCU allocation.
 type Allocation struct {
+	Generation   uint64
 	ContainerID  string
 	AllocationID string
 	DeviceIndex  int
@@ -110,7 +111,7 @@ func (m *Manager) Backend() Backend {
 // still alive reuses it without creating a second one.
 func (m *Manager) Allocate(containerID string, req *Request) (*Allocation, error) {
 	var alloc *Allocation
-	err := m.withLock(func() error {
+	err := m.withLock(func(_ *admission.Transaction) error {
 		var err error
 		alloc, err = m.allocateLocked(containerID, req)
 		return err
@@ -131,11 +132,13 @@ func (m *Manager) AllocateInTransaction(tx *admission.Transaction, id string, re
 	err := m.states.WithLock(func() error { var err error; result, err = m.allocateLocked(id, req); return err })
 	return result, err
 }
-func (m *Manager) withLock(fn func() error) error {
+func (m *Manager) withLock(fn func(*admission.Transaction) error) error {
 	if m.admissionStore == nil {
-		return m.states.WithLock(fn)
+		return m.states.WithLock(func() error { return fn(nil) })
 	}
-	return m.admissionStore.WithLock(func(_ *admission.Transaction) error { return m.states.WithLock(fn) })
+	return m.admissionStore.WithLock(func(tx *admission.Transaction) error {
+		return m.states.WithLock(func() error { return fn(tx) })
+	})
 }
 
 func (m *Manager) allocateLocked(containerID string, req *Request) (*Allocation, error) {
@@ -180,6 +183,7 @@ func (m *Manager) allocateLocked(containerID string, req *Request) (*Allocation,
 		if err != nil {
 			return nil, err
 		}
+		st.Generation++
 		st.LeaseAt = time.Now().UTC()
 		st.CreatorPID, st.CreatorStartTime = pid, start
 		if err := m.states.Save(st); err != nil {
@@ -276,7 +280,7 @@ func (m *Manager) allocateLocked(containerID string, req *Request) (*Allocation,
 	st.Phase = PhaseActive
 	st.Candidates = nil
 	if err := m.states.Save(st); err != nil {
-		return nil, errors.Join(fmt.Errorf("failed to persist active vHCU: %w", err), m.releaseState(st))
+		return nil, errors.Join(fmt.Errorf("failed to persist active vHCU: %w", err), m.releaseState(nil, st))
 	}
 	m.logger.Infof("Created dynamic vHCU %d on device %d (%d CU, %d MiB) for container %s", idx, sel.DeviceIndex, sel.ComputeUnits, sel.MemMiB, containerID)
 	return allocationFromState(st, false), nil
@@ -325,7 +329,7 @@ func (m *Manager) reuseWholeCardLease(id string, req *Request) (*Allocation, err
 }
 
 func allocationFromState(st *State, reused bool) *Allocation {
-	return &Allocation{ContainerID: st.ContainerID, AllocationID: st.AllocationID, DeviceIndex: st.DeviceIndex, VdevIndex: st.VdevIndex, PciBusID: st.PciBusID, Cores: st.Cores, MemMiB: st.MemMiB, ComputeUnits: st.ComputeUnits, Reused: reused}
+	return &Allocation{Generation: st.Generation, ContainerID: st.ContainerID, AllocationID: st.AllocationID, DeviceIndex: st.DeviceIndex, VdevIndex: st.VdevIndex, PciBusID: st.PciBusID, Cores: st.Cores, MemMiB: st.MemMiB, ComputeUnits: st.ComputeUnits, Reused: reused}
 }
 
 // Read/query failures never imply that the recorded instance disappeared.
@@ -342,10 +346,7 @@ func (m *Manager) reconcileExistingState(containerID string, req *Request) (*Sta
 		return nil, m.keepPending(st, fmt.Errorf("unfinished or ambiguous allocation for %s requires operator review", containerID))
 	}
 	if st.Phase == PhaseReleasing {
-		if err := m.releaseState(st); err != nil {
-			return nil, err
-		}
-		return nil, nil
+		return nil, fmt.Errorf("container %s has an unfinished release; run vhcu gc before retrying", containerID)
 	}
 	exists, err := m.ownedVdevExists(st)
 	if err != nil {
@@ -368,61 +369,90 @@ func (m *Manager) keepPending(st *State, cause error) error {
 	return errors.Join(cause, m.states.Save(st))
 }
 
-// ReleaseAllocation only rolls back the allocation created by this attempt.
-// Reused instances and subsequent allocations with the same container ID are
-// unaffected by a failed create or a delayed poststop hook.
-func (m *Manager) ReleaseAllocationInTransaction(tx *admission.Transaction, id, token string) error {
-	if !tx.Valid() || (m.admissionStore != nil && !tx.BelongsTo(m.admissionStore)) {
-		return fmt.Errorf("release requires an active admission transaction")
+// RollbackAllocation belongs to one create attempt. The poststop hook uses
+// the stable allocation ID, whereas a rollback must also match the generation.
+func (m *Manager) RollbackAllocation(tx *admission.Transaction, alloc *Allocation) error {
+	if alloc == nil || alloc.FullCard || alloc.Reused {
+		return nil
 	}
-	return m.states.WithLock(func() error { return m.releaseAllocationLocked(id, token) })
-}
-func (m *Manager) releaseAllocationLocked(id, token string) error {
-	st, err := m.states.Load(id)
-	if err != nil || st == nil {
-		return err
+	rollback := func(active *admission.Transaction) error {
+		st, err := m.states.Load(alloc.ContainerID)
+		if err != nil || st == nil {
+			return err
+		}
+		if st.AllocationID != alloc.AllocationID || st.Generation != alloc.Generation {
+			return nil
+		}
+		// A static replay by the same owner refreshes only the access lease.
+		// Our own lease has already been rolled back by the runtime.
+		if active != nil {
+			leases, err := active.Leases()
+			if err != nil {
+				return err
+			}
+			for _, l := range leases {
+				if l.ContainerID == st.ContainerID && slices.Equal(l.RuntimeCommand, st.RuntimeCommand) &&
+					slices.ContainsFunc(l.VirtualDevices, func(v admission.VirtualDevice) bool { return v.Index == st.VdevIndex }) {
+					return nil
+				}
+			}
+		}
+		return m.releaseState(active, st)
 	}
-	if token == "" || st.AllocationID != token {
-		return fmt.Errorf("allocation token mismatch for container %s; preserving vHCU", id)
+	if !tx.Valid() {
+		return m.withLock(rollback)
 	}
-	return m.releaseState(st)
+	if m.admissionStore != nil && !tx.BelongsTo(m.admissionStore) {
+		return fmt.Errorf("rollback requires the allocation's admission transaction")
+	}
+	return m.states.WithLock(func() error { return rollback(tx) })
 }
 
 func (m *Manager) ReleaseAllocation(containerID, allocationID string) error {
-	return m.withLock(func() error { return m.releaseAllocationLocked(containerID, allocationID) })
-}
-
-func (m *Manager) Release(containerID string) error {
-	return m.withLock(func() error { return m.releaseLocked(containerID) })
-}
-
-func (m *Manager) releaseLocked(containerID string) error {
-	st, err := m.states.Load(containerID)
-	if err != nil || st == nil {
-		return err
+	if allocationID == "" {
+		return fmt.Errorf("missing allocation token")
 	}
-	return m.releaseState(st)
+	return m.release(containerID, allocationID)
+}
+
+func (m *Manager) Release(containerID string) error { return m.release(containerID, "") }
+
+func (m *Manager) release(id, token string) error {
+	return m.withLock(func(tx *admission.Transaction) error {
+		st, err := m.states.Load(id)
+		if err != nil || st == nil {
+			return err
+		}
+		if token != "" && st.AllocationID != token {
+			return fmt.Errorf("allocation token mismatch for container %s; preserving vHCU", id)
+		}
+		return m.releaseState(tx, st)
+	})
 }
 
 // All cleanup paths retain ownership and configuration until destruction is
 // confirmed. Unresolved creates are deliberately never guessed at.
-func (m *Manager) releaseState(st *State) error {
+func (m *Manager) releaseState(tx *admission.Transaction, st *State) error {
 	if st.Phase == PhasePending || st.Phase == PhaseCreating || st.VdevIndex == Unset {
 		return m.keepPending(st, fmt.Errorf("allocation for %s is unresolved; operator review required (candidates=%v)", st.ContainerID, st.Candidates))
 	}
+	var ownerToken string
+	device := admission.VirtualDevice{Index: st.VdevIndex, BusID: st.PciBusID, Identity: st.Identity}
 	if m.admissionStore != nil {
 		leases, err := m.admissionStore.Leases()
 		if err != nil {
 			return err
 		}
 		for _, l := range leases {
-			if l.ContainerID == st.ContainerID && slices.Equal(l.RuntimeCommand, st.RuntimeCommand) {
-				continue
-			}
 			for _, v := range l.VirtualDevices {
-				if v.Index == st.VdevIndex {
+				if v.Index != st.VdevIndex {
+					continue
+				}
+				if l.ContainerID != st.ContainerID || !slices.Equal(l.RuntimeCommand, st.RuntimeCommand) ||
+					v != device || ownerToken != "" || !tx.BelongsTo(m.admissionStore) {
 					return fmt.Errorf("vHCU %d still has access lease %s; preserving allocation", st.VdevIndex, l.Token)
 				}
+				ownerToken = l.Token
 			}
 		}
 	}
@@ -441,6 +471,12 @@ func (m *Manager) releaseState(st *State) error {
 	}
 	if err := m.removeOwnedConfFiles(st); err != nil {
 		return err
+	}
+	// Keep the releasing record until both driver and access cleanup succeed.
+	if ownerToken != "" {
+		if err := tx.ReleaseVirtual(st.ContainerID, ownerToken, device); err != nil {
+			return err
+		}
 	}
 	return m.states.Delete(st.ContainerID)
 }
@@ -620,7 +656,7 @@ type ContainerProbe func(*State) (ContainerStatus, error)
 // covers the gap between Toolkit allocation and the OCI runtime's create.
 func (m *Manager) GC(probe ContainerProbe) (*GCResult, error) {
 	result := &GCResult{}
-	err := m.withLock(func() error {
+	err := m.withLock(func(tx *admission.Transaction) error {
 		states, err := m.states.List()
 		if err != nil {
 			return err
@@ -637,40 +673,39 @@ func (m *Manager) GC(probe ContainerProbe) (*GCResult, error) {
 			if time.Since(leaseAt) < m.gcGrace {
 				continue
 			}
-			if st.Phase == PhaseActive || st.Phase == PhaseCreating {
-				creating, err := creatorRunning(st)
-				if err != nil {
-					result.Deferred = append(result.Deferred, st.ContainerID)
-					m.logger.Warningf("GC: creator query failed for %s: %v", st.ContainerID, err)
-					continue
-				}
-				if creating {
-					continue
-				}
-				if probe == nil {
-					result.Deferred = append(result.Deferred, st.ContainerID)
-					continue
-				}
-				status, err := probe(st)
+			// Retrying a failed release also requires a fresh owner check.
+			creating, err := creatorRunning(st)
+			if err != nil {
+				result.Deferred = append(result.Deferred, st.ContainerID)
+				m.logger.Warningf("GC: creator query failed for %s: %v", st.ContainerID, err)
+				continue
+			}
+			if creating {
+				continue
+			}
+			if probe == nil {
+				result.Deferred = append(result.Deferred, st.ContainerID)
+				continue
+			}
+			status, err := probe(st)
+			if err != nil || status == ContainerUnknown {
+				result.Deferred = append(result.Deferred, st.ContainerID)
+				m.logger.Warningf("GC: cannot determine status of %s: %v", st.ContainerID, err)
+				continue
+			}
+			if status == ContainerLive {
+				continue
+			}
+			// A fresh final query avoids releasing an allocation whose runtime
+			// changed state while an earlier status query was being processed.
+			status, err = probe(st)
+			if err != nil || (status != ContainerAbsent && status != ContainerStopped) {
 				if err != nil || status == ContainerUnknown {
 					result.Deferred = append(result.Deferred, st.ContainerID)
-					m.logger.Warningf("GC: cannot determine status of %s: %v", st.ContainerID, err)
-					continue
 				}
-				if status == ContainerLive {
-					continue
-				}
-				// A fresh final query avoids releasing an allocation whose runtime
-				// changed state while an earlier status query was being processed.
-				status, err = probe(st)
-				if err != nil || (status != ContainerAbsent && status != ContainerStopped) {
-					if err != nil || status == ContainerUnknown {
-						result.Deferred = append(result.Deferred, st.ContainerID)
-					}
-					continue
-				}
+				continue
 			}
-			if err := m.releaseState(st); err != nil {
+			if err := m.releaseState(tx, st); err != nil {
 				m.logger.Warningf("GC: preserving vHCU of %s: %v", st.ContainerID, err)
 				result.Deferred = append(result.Deferred, st.ContainerID)
 				continue

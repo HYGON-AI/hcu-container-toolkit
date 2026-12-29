@@ -13,13 +13,14 @@ import (
 )
 
 type builder struct {
-	env    map[string]string
-	mounts []specs.Mount
+	swarmResource string
+	env           map[string]string
+	mounts        []specs.Mount
 }
 
 // New creates a new DTK image from the input options.
 func New(opt ...Option) (DTK, error) {
-	b := &builder{}
+	b := &builder{swarmResource: "DOCKER_RESOURCE_HCU"}
 	for _, o := range opt {
 		if err := o(b); err != nil {
 			return DTK{}, err
@@ -35,14 +36,26 @@ func New(opt ...Option) (DTK, error) {
 // build creates a DTK image from the builder.
 func (b builder) build() (DTK, error) {
 	c := DTK{
-		env:    b.env,
-		mounts: b.mounts,
+		swarmResource: b.swarmResource,
+		env:           b.env,
+		mounts:        b.mounts,
 	}
 	return c, nil
 }
 
 // Option is a functional option for creating a DTK image.
 type Option func(*builder) error
+
+// WithSwarmResource selects the one Docker generic resource managed by HCU.
+func WithSwarmResource(key string) Option {
+	key = strings.TrimSpace(key)
+	return func(b *builder) error {
+		if key != "" {
+			b.swarmResource = key
+		}
+		return nil
+	}
+}
 
 // WithEnv sets the environment variables to use when creating the DTK image.
 // Note that this also overwrites the values set with WithEnvMap.

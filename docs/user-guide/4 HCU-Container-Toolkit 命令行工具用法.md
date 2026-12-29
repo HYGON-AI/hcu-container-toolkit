@@ -219,7 +219,7 @@ hcu-ctk config default -o /etc/hcu-container-runtime/config.toml
 HCU Tracker 用于配置整卡共享或独占策略，并查看整卡预约、虚拟卡及其访问预约。默认处于 disabled 状态，启用后才执行整卡独占限制。
 
 > [!TIP]  
-> 适用于 legacy 模式下通过`HCU_VISIBLE_DEVICES`、`NVIDIA_VISIBLE_DEVICES`、`--gpus`和`DOCKER_RESOURCE_*`请求的整卡，包括镜像默认请求全部卡的情况。整卡与虚拟卡互斥检查不受 Tracker 开关影响；CDI 方式不受此准入机制约束。
+> 适用于 legacy 模式下通过`HCU_VISIBLE_DEVICES`、`NVIDIA_VISIBLE_DEVICES`、`--gpus`和`swarm-resource`指定的环境变量（默认`DOCKER_RESOURCE_HCU`）请求的整卡，包括镜像默认请求全部卡的情况。整卡与虚拟卡互斥检查不受 Tracker 开关影响；CDI 方式不受此准入机制约束。
 
 ### 4.4.1 启用/禁用 HCU Tracker
 
@@ -382,7 +382,7 @@ hcu-ctk vhcu 子命令用于动态 vHCU 切分功能的环境自检与运维管�
 
 ### 4.7.1 vhcu check
 
-对宿主机执行自检，确认是否满足动态切分的前置条件，包括配置开关、root 权限、DTK 驱动版本（≥ 6.2.26）、`hy-smi virtual` 可用性及各卡容量探测。
+对宿主机执行自检，确认是否满足动态切分的前置条件，包括运行时模式（`legacy`或`auto`）、配置开关、root 权限、DTK 驱动版本（≥ 6.2.26）、`hy-smi virtual` 可用性及各卡容量探测。
 
 ```bash
 $ hcu-ctk vhcu check
@@ -453,6 +453,8 @@ No dynamic vHCU to reclaim
 ```
 
 回收钩子的执行结果记录在`/var/log/hcu-container-toolkit-vhcu.log`。若虚拟卡未回收，先查看该日志，再通过`vhcu show <完整容器 ID>`查看阶段与错误；没有日志时，检查运行时日志和钩子是否执行。
+
+回收前，gc 会再次查询原 OCI 运行时，确认容器已停止或不存在。`releasing`阶段的记录同样需要确认。销毁成功后，gc 会清理归属容器对该实例的访问预约，保留其他设备的预约。若回收中断，请先执行`hcu-ctk vhcu gc`完成回收，再用相同容器 ID 申请新的动态虚拟卡。
 
 若 vHCU 仍有其他容器的访问预约（例如升级前遗留的访问），回收会失败并保留资源。先删除这些访问容器，必要时按 4.4.5 清理残留访问预约，再重试`vhcu gc`。状态无法确认、配置身份不匹配或存在`pending`记录时，不会强制销毁；命令会输出保留项并以非零状态退出。保留记录的处理步骤见 4.7.6。
 

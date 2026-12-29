@@ -64,6 +64,7 @@ func (tx *Transaction) Refresh(l *Lease) error {
 		if leases[i].Token != l.Token {
 			continue
 		}
+		leases[i].Generation++
 		leases[i].LeaseAt = time.Now().UTC()
 		leases[i].CreatorPID = os.Getpid()
 		leases[i].BootID = bootID()

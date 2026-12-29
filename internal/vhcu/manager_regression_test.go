@@ -86,7 +86,18 @@ func TestCleanupFailureRetainedAcrossReconcileAndGC(t *testing.T) {
 		t.Fatalf("failed cleanup lost ownership or conf: %+v %v", st, err)
 	}
 	b.destroyFails = 0
-	result, err := m.GC(nil)
+	for _, probe := range []ContainerProbe{
+		nil,
+		func(*State) (ContainerStatus, error) { return ContainerLive, nil },
+		func(*State) (ContainerStatus, error) { return ContainerUnknown, errors.New("runtime unavailable") },
+	} {
+		calls := b.destroyCalls
+		res, err := m.GC(probe)
+		if err != nil || len(res.Released) != 0 || b.destroyCalls != calls {
+			t.Fatalf("releasing state reclaimed without confirmed exit: %+v %v", res, err)
+		}
+	}
+	result, err := m.GC(absentOwner)
 	if err != nil || len(result.Released) != 1 {
 		t.Fatalf("GC could not retry releasing state: %+v %v", result, err)
 	}

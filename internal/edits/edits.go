@@ -10,6 +10,7 @@ import (
 	"hcu-container-toolkit/internal/discover"
 	"hcu-container-toolkit/internal/logger"
 	"hcu-container-toolkit/internal/oci"
+	"slices"
 
 	"tags.cncf.io/container-device-interface/pkg/cdi"
 	"tags.cncf.io/container-device-interface/specs-go"
@@ -106,10 +107,31 @@ func (e *edits) Modify(spec *ociSpecs.Spec) error {
 	for _, device := range e.DeviceNodes {
 		e.logger.Infof("Injecting %v", device.Path)
 	}
+
+	filtered := *e.ContainerEdits.ContainerEdits
+	filtered.Hooks = e.hooksToInject(spec)
 	e.logger.Infof("Hooks:")
-	for _, hook := range e.Hooks {
+	for _, hook := range filtered.Hooks {
 		e.logger.Infof("Injecting %v %v", hook.Path, hook.Args)
 	}
+	return (&cdi.ContainerEdits{ContainerEdits: &filtered}).Apply(spec)
+}
 
-	return e.Apply(spec)
+// Reapplying a modified OCI bundle must not append the same hooks again.
+func (e *edits) hooksToInject(spec *ociSpecs.Spec) []*specs.Hook {
+	if spec == nil || spec.Hooks == nil || len(e.Hooks) == 0 {
+		return e.Hooks
+	}
+	return slices.DeleteFunc(slices.Clone(e.Hooks), func(h *specs.Hook) bool {
+		var existing []ociSpecs.Hook
+		switch h.HookName {
+		case cdi.PoststopHook:
+			existing = spec.Hooks.Poststop
+		case cdi.CreateContainerHook:
+			existing = spec.Hooks.CreateContainer
+		}
+		return slices.ContainsFunc(existing, func(old ociSpecs.Hook) bool {
+			return old.Path == h.Path && slices.Equal(old.Args, h.Args) && slices.Equal(old.Env, h.Env) && old.Timeout == nil && h.Timeout == nil
+		})
+	})
 }

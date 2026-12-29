@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -24,6 +23,7 @@ import (
 // a map of environment variable to values that can be used to perform lookups
 // such as requirements.
 type DTK struct {
+	swarmResource    string
 	env              map[string]string
 	mounts           []specs.Mount
 	ContainerId      string
@@ -32,16 +32,19 @@ type DTK struct {
 
 // NewDTKImageFromSpec creates a DTK image from the input OCI runtime spec.
 // The process environment is read (if present) to construct the DTK Image.
-func NewDTKImageFromSpec(spec *specs.Spec) (DTK, error) {
+func NewDTKImageFromSpec(spec *specs.Spec, options ...Option) (DTK, error) {
+	if spec == nil {
+		return DTK{}, fmt.Errorf("missing OCI spec")
+	}
 	var env []string
-	if spec != nil && spec.Process != nil {
+	if spec.Process != nil {
 		env = spec.Process.Env
 	}
+	return New(append([]Option{WithEnv(env), WithMounts(spec.Mounts)}, options...)...)
+}
 
-	return New(
-		WithEnv(env),
-		WithMounts(spec.Mounts),
-	)
+func (i DTK) SwarmResource() (string, string) {
+	return i.swarmResource, strings.TrimSpace(i.env[i.swarmResource])
 }
 
 // LoadHyhalMethod
@@ -92,16 +95,9 @@ func (i DTK) DevicesFromEnvvars(envVars ...string) VisibleDevices {
 			}
 		}
 	}
-	// Resolve resource selectors with the same catalog as explicit selectors.
-	var resourceKeys []string
-	for key := range i.env {
-		if strings.HasPrefix(key, "DOCKER_RESOURCE_") {
-			resourceKeys = append(resourceKeys, key)
-		}
-	}
-	sort.Strings(resourceKeys)
-	for _, key := range resourceKeys {
-		for _, d := range strings.Split(i.env[key], ",") {
+	// Docker also exports unrelated resources, such as license counts.
+	if _, value := i.SwarmResource(); value != "" {
+		for _, d := range strings.Split(value, ",") {
 			d = strings.TrimSpace(d)
 			if d != "" && !requested[d] {
 				devices = append(devices, d)
@@ -351,7 +347,7 @@ func (i DTK) MIGVisibleDevicesFromEnvVar() []string {
 func (i DTK) WithWholeDevices(busIDs []string, token string) DTK {
 	env := make(map[string]string, len(i.env)+1)
 	for k, v := range i.env {
-		if k != EnvVarNvidiaVisibleDevices && !strings.HasPrefix(k, "DOCKER_RESOURCE_") {
+		if k != EnvVarNvidiaVisibleDevices && k != i.swarmResource {
 			env[k] = v
 		}
 	}

@@ -361,15 +361,11 @@ func initializeHCUTracker() error {
 	} else if _, statErr := os.Stat(hcuTrackerFile); !os.IsNotExist(statErr) {
 		return err
 	}
-	hcusInfo, err := hyhcu.GetHYHCUs()
+	hcusInfo, uuidToHCUIdMap, err := hyhcu.Topology()
 	if err != nil {
 		return fmt.Errorf("Failed to get HY HCUs info, Error: %v", err)
 	}
 
-	uuidToHCUIdMap, err := hyhcu.GetUniqueIdToDeviceIndexMap()
-	if err != nil {
-		uuidToHCUIdMap = make(map[string][]int) // Continue with empty map
-	}
 	hcuIdToUUIDMap := make(map[int]string)
 	for uuid, hcuIds := range uuidToHCUIdMap {
 		if strings.HasPrefix(uuid, "0x") || strings.HasPrefix(uuid, "0X") {

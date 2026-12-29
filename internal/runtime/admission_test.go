@@ -195,7 +195,7 @@ func TestVirtualOwnershipReplayAndStaticSharing(t *testing.T) {
 					if err := checkAdmissionInventory(id, scope, nil, virtual, backend, physical, states, leases, nil); err != nil {
 						return err
 					}
-					current, cleanup, err := reserveDeviceAccess(store, tx, &reservationTracker{}, id, scope, nil, nil, []admission.VirtualDevice{{Index: 7, BusID: bus, Identity: "config-A"}})
+					current, cleanup, err := reserveDeviceAccess(store, tx, &reservationTracker{}, id, scope, nil, []admission.VirtualDevice{{Index: 7, BusID: bus, Identity: "config-A"}})
 					if err != nil {
 						return err
 					}
@@ -269,12 +269,14 @@ func TestVirtualOwnershipRejectsMixedRequestAtomically(t *testing.T) {
 }
 
 type reservationTracker struct {
+	selectors string
 	hcuTracker.Interface
 	tokens map[string]string
 	fail   bool
 }
 
-func (t *reservationTracker) ReserveHCUsWithToken(_ string, id, token string) ([]int, error) {
+func (t *reservationTracker) ReserveHCUsWithToken(selectors, id, token string) ([]int, error) {
+	t.selectors = selectors
 	if t.fail {
 		return nil, errors.New("exclusive conflict")
 	}
@@ -294,7 +296,7 @@ func TestWholeReservationRollback(t *testing.T) {
 			tracker := &reservationTracker{tokens: map[string]string{}, fail: fail}
 			var cleanup func() error
 			err := store.WithLock(func(tx *admission.Transaction) error {
-				_, release, err := reserveWholeCards(store, tx, tracker, "owner", []string{"/runc"}, []string{"bus"}, []string{"0"})
+				_, release, err := reserveDeviceAccess(store, tx, tracker, "owner", []string{"/runc"}, []string{"0000:81:00.0"}, nil)
 				cleanup = release
 				return err
 			})
@@ -317,11 +319,11 @@ func TestWholeReservationReplayRollbackPreservesOwner(t *testing.T) {
 	store := &admission.Store{Dir: t.TempDir(), Timeout: time.Second}
 	tracker := &reservationTracker{tokens: map[string]string{}}
 	err := store.WithLock(func(tx *admission.Transaction) error {
-		first, _, err := reserveWholeCards(store, tx, tracker, "owner", nil, []string{"bus"}, []string{"0"})
+		first, _, err := reserveDeviceAccess(store, tx, tracker, "owner", nil, []string{"0000:81:00.0"}, nil)
 		if err != nil {
 			return err
 		}
-		again, cleanup, err := reserveWholeCards(store, tx, tracker, "owner", nil, []string{"bus"}, []string{"0"})
+		again, cleanup, err := reserveDeviceAccess(store, tx, tracker, "owner", nil, []string{"0000:81:00.0"}, nil)
 		if err != nil {
 			return err
 		}
@@ -345,7 +347,7 @@ func TestStaticAccessRollbackNeverTouchesTrackerOrDriver(t *testing.T) {
 	tracker := &reservationTracker{}
 	var cleanup func() error
 	if err := s.WithLock(func(tx *admission.Transaction) error {
-		_, release, err := reserveDeviceAccess(s, tx, tracker, "static", nil, nil, nil, []admission.VirtualDevice{{Index: 7, BusID: "bus", Identity: "config"}})
+		_, release, err := reserveDeviceAccess(s, tx, tracker, "static", nil, nil, []admission.VirtualDevice{{Index: 7, BusID: "bus", Identity: "config"}})
 		cleanup = release
 		return err
 	}); err != nil {
@@ -357,5 +359,34 @@ func TestStaticAccessRollbackNeverTouchesTrackerOrDriver(t *testing.T) {
 	leases, err := s.Leases()
 	if err != nil || len(leases) != 0 {
 		t.Fatalf("leaked static lease %v %v", leases, err)
+	}
+}
+
+func TestOriginalRollbackAfterReplayPreservesBothLedgers(t *testing.T) {
+	store := &admission.Store{Dir: t.TempDir(), Timeout: time.Second}
+	tracker := &reservationTracker{tokens: map[string]string{}}
+	buses := []string{"0000:81:00.0", "0000:83:00.0"}
+	var original func() error
+	for i := range 2 {
+		err := store.WithLock(func(tx *admission.Transaction) error {
+			_, cleanup, err := reserveDeviceAccess(store, tx, tracker, "owner", []string{"/runc"}, buses, nil)
+			if i == 0 {
+				original = cleanup
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tracker.selectors != strings.Join(buses, ",") {
+			t.Fatalf("tracker did not receive physical BDFs: %s", tracker.selectors)
+		}
+	}
+	if err := original(); err != nil {
+		t.Fatal(err)
+	}
+	leases, err := store.Leases()
+	if err != nil || len(leases) != 1 || leases[0].Token != tracker.tokens["owner"] {
+		t.Fatalf("original rollback removed replayed reservation: %+v %v", leases, err)
 	}
 }

@@ -124,3 +124,32 @@ func TestVirtualAccessLeasesAreScopedAndBlockWholeCards(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestReleaseVirtualPreservesOtherDevices(t *testing.T) {
+	store := &Store{Dir: t.TempDir(), Timeout: time.Second}
+	if err := store.WithLock(func(tx *Transaction) error {
+		devices := []VirtualDevice{{Index: 1, BusID: "one", Identity: "a"}, {Index: 2, BusID: "two", Identity: "b"}}
+		lease, _, err := tx.AcquireDevices("owner", []string{"/runc"}, []string{"three"}, devices)
+		if err != nil {
+			return err
+		}
+		changed := devices[0]
+		changed.Identity = "new"
+		if err = tx.ReleaseVirtual("owner", lease.Token, changed); err == nil {
+			t.Fatal("accepted a changed configuration")
+		}
+		if err = tx.ReleaseVirtual("owner", lease.Token, devices[0]); err != nil {
+			return err
+		}
+		ls, err := tx.Leases()
+		if err != nil {
+			return err
+		}
+		if len(ls) != 1 || ls[0].Token != lease.Token || len(ls[0].VirtualDevices) != 1 || ls[0].VirtualDevices[0] != devices[1] || !Occupied(ls, "three") {
+			t.Fatalf("mixed lease modified incorrectly: %+v", ls)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

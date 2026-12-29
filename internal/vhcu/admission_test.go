@@ -7,6 +7,7 @@ package vhcu
 
 import (
 	"hcu-container-toolkit/internal/admission"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -138,5 +139,102 @@ func TestDynamicDestroyPreservesStaticBorrowers(t *testing.T) {
 	}
 	if b.destroyCalls != 1 {
 		t.Fatal("owned vdev not reclaimed after borrower release")
+	}
+}
+
+func TestRollbackAfterDynamicReplay(t *testing.T) {
+	m, b, store := admittedManager(t)
+	req := &Request{MemMiB: 8192, RuntimeCommand: []string{"/runc"}}
+	first, err := m.Allocate("owner", req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay, err := m.Allocate("owner", req)
+	if err != nil || !replay.Reused || first.Generation == replay.Generation {
+		t.Fatalf("missing replay protection: %+v %v", replay, err)
+	}
+	for _, a := range []*Allocation{first, replay} {
+		if err := m.RollbackAllocation(nil, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if b.destroyCalls != 0 {
+		t.Fatal("failed create destroyed a reused allocation")
+	}
+	if err := m.ReleaseAllocation("owner", first.AllocationID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WithLock(func(tx *admission.Transaction) error {
+		fresh, err := m.AllocateInTransaction(tx, "owner", req)
+		if err != nil {
+			return err
+		}
+		return m.RollbackAllocation(tx, fresh)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if b.destroyCalls != 2 {
+		t.Fatalf("poststop and fresh rollback should both release, got %d", b.destroyCalls)
+	}
+}
+
+func TestGCReleasesOnlyMatchingVirtualAccess(t *testing.T) {
+	for _, status := range []ContainerStatus{ContainerStopped, ContainerAbsent} {
+		m, b, store := admittedManager(t)
+		req := &Request{MemMiB: 8192, RuntimeCommand: []string{"/runc", "list", "--format", "json"}}
+		access := func(id string) error {
+			st, err := m.states.Load(id)
+			if err != nil || st == nil {
+				t.Fatalf("missing state: %v", err)
+			}
+			return store.WithLock(func(tx *admission.Transaction) error {
+				_, _, err := tx.AcquireDevices(id, st.RuntimeCommand, nil, []admission.VirtualDevice{{Index: st.VdevIndex, BusID: st.PciBusID, Identity: st.Identity}})
+				return err
+			})
+		}
+		first, err := m.Allocate("owner", req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = access("owner"); err != nil {
+			t.Fatal(err)
+		}
+		if err = m.RollbackAllocation(nil, first); err != nil || b.destroyCalls != 0 {
+			t.Fatalf("rollback ignored active access: %v", err)
+		}
+		probe := func(*State) (ContainerStatus, error) { return status, nil }
+		b.destroyFails = m.destroyRetry
+		if res, err := m.GC(probe); err != nil || len(res.Deferred) != 1 {
+			t.Fatalf("failed destroy not retained: %+v %v", res, err)
+		}
+		if leases, err := store.Leases(); err != nil || len(leases) != 1 {
+			t.Fatalf("lost lease during failed destroy: %v %v", leases, err)
+		}
+		// Fail the lease write after successful driver destruction. GC must
+		// retain enough state to finish the cleanup without another destroy.
+		blocked := filepath.Join(store.Dir, "leases.json.tmp")
+		if err := os.Mkdir(blocked, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := m.GC(probe); err != nil || len(res.Deferred) != 1 || len(b.vdevs) != 0 {
+			t.Fatalf("lease write failure lost cleanup state: %+v %v", res, err)
+		}
+		destroys := b.destroyCalls
+		if err := os.Remove(blocked); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := m.GC(probe); err != nil || len(res.Released) != 1 || b.destroyCalls != destroys {
+			t.Fatalf("GC retry: %+v %v", res, err)
+		}
+		if leases, err := store.Leases(); err != nil || len(leases) != 0 {
+			t.Fatalf("stale lease after GC: %v %v", leases, err)
+		}
+		next, err := m.Allocate("next", req)
+		if err != nil || next.VdevIndex != first.VdevIndex {
+			t.Fatalf("index not reused: %+v %v", next, err)
+		}
+		if err = access("next"); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
