@@ -52,7 +52,7 @@ func performAction(c *cli.Context, logger logger.Interface) error {
 	vhcuCfg := cfg.HCUContainerRuntimeConfig.VHCU
 	mode := cfg.HCUContainerRuntimeConfig.Mode
 	if vhcuCfg.Enabled && mode != "auto" && mode != "legacy" {
-		return cli.Exit(fmt.Sprintf("dynamic vHCU requires legacy runtime mode; configured mode is %q", mode), 1)
+		return cli.Exit(fmt.Sprintf(`dynamic vHCU requires hcu-container-runtime.mode to be "legacy" or "auto"; configured mode is %q`, mode), 1)
 	}
 	caps := vhcu.Detect(vhcuCfg.HysmiPath)
 

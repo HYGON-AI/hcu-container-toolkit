@@ -28,7 +28,7 @@ mode = "cdi"
 		t.Fatal(err)
 	}
 	err := performAction(cli.NewContext(cli.NewApp(), nil, nil), &logger.NullLogger{})
-	if err == nil || !strings.Contains(err.Error(), "legacy") || !strings.Contains(err.Error(), "cdi") {
-		t.Fatalf("expected explicit CDI rejection, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "legacy") || !strings.Contains(err.Error(), "auto") || !strings.Contains(err.Error(), "cdi") {
+		t.Fatalf("expected CDI rejection listing legacy and auto as allowed modes, got %v", err)
 	}
 }
