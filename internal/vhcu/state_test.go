@@ -143,3 +143,18 @@ func TestFailedStateWritePreservesPreviousRecord(t *testing.T) {
 		t.Fatalf("failed write damaged previous ownership: %+v %v", saved, err)
 	}
 }
+
+func TestListSkipsVanishedRecord(t *testing.T) {
+	store := testStore(t)
+	if err := store.Save(&State{ContainerID: "remaining", Phase: PhaseActive}); err != nil {
+		t.Fatal(err)
+	}
+	// A dangling entry deterministically reproduces ENOENT after ReadDir.
+	if err := os.Symlink(store.Path("gone"), store.Path("deleted")); err != nil {
+		t.Fatal(err)
+	}
+	states, err := store.List()
+	if err != nil || len(states) != 1 || states[0] == nil || states[0].ContainerID != "remaining" {
+		t.Fatalf("unexpected state list: %v %v", states, err)
+	}
+}

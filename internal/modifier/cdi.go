@@ -65,7 +65,7 @@ func getDevicesFromSpec(logger logger.Interface, ociSpec oci.Spec, cfg *config.C
 		return annotationDevices, nil
 	}
 
-	container, err := image.NewDTKImageFromSpec(rawSpec)
+	container, err := image.NewDTKImageFromSpec(rawSpec, image.WithSwarmResource(cfg.SwarmResource))
 	if err != nil {
 		return nil, err
 	}

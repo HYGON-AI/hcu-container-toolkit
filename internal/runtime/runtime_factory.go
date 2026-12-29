@@ -73,7 +73,7 @@ func newSpecModifier(l logger.Interface, cfg *config.Config, spec oci.Spec, driv
 	if err != nil {
 		return nil, err
 	}
-	img, err := image.NewDTKImageFromSpec(raw)
+	img, err := image.NewDTKImageFromSpec(raw, image.WithSwarmResource(cfg.SwarmResource))
 	if err != nil {
 		return nil, err
 	}
@@ -114,7 +114,7 @@ func newSpecModifierLocked(logger logger.Interface, cfg *config.Config, ociSpec 
 		}
 	}()
 
-	image, err := image.NewDTKImageFromSpec(rawSpec)
+	image, err := image.NewDTKImageFromSpec(rawSpec, image.WithSwarmResource(cfg.SwarmResource))
 	if err != nil {
 		return nil, err
 	}

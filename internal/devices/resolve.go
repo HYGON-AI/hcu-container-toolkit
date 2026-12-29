@@ -27,16 +27,13 @@ type Card struct {
 }
 
 func BusIDs() ([]string, error) {
-	patterns := []string{"/sys/module/hy*cu/drivers/pci:hy*cu/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*", "/sys/module/hy*cu/drivers/pci:amdgpu/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*"}
+	paths, err := hyhcu.PCIDevicePaths(&hyhcu.DefaultFS{})
+	if err != nil {
+		return nil, err
+	}
 	var buses []string
-	for _, pattern := range patterns {
-		paths, err := filepath.Glob(pattern)
-		if err != nil {
-			return nil, err
-		}
-		for _, path := range paths {
-			buses = append(buses, strings.ToLower(filepath.Base(path)))
-		}
+	for _, path := range paths {
+		buses = append(buses, strings.ToLower(filepath.Base(path)))
 	}
 	slices.Sort(buses)
 	return slices.Compact(buses), nil
@@ -65,11 +62,7 @@ func Catalog() ([]Card, error) {
 	if err != nil {
 		return nil, err
 	}
-	infos, err := hyhcu.GetHYHCUs()
-	if err != nil {
-		return nil, err
-	}
-	uuids, err := hyhcu.GetUniqueIdToDeviceIndexMap()
+	infos, uuids, err := hyhcu.Topology()
 	if err != nil {
 		return nil, err
 	}
@@ -134,16 +127,19 @@ func Resolve(selectors []string, cards []Card) ([]Card, error) {
 				}
 			}
 		}
-		found := false
+		match := -1
 		for i, c := range cards {
 			if s == strings.ToLower(c.BusID) || slices.Contains(c.UUIDs, s) {
-				selected[i] = true
-				found = true
+				if match >= 0 && !strings.EqualFold(cards[match].BusID, c.BusID) {
+					return fmt.Errorf("ambiguous HCU selector %q matches multiple physical cards", raw)
+				}
+				match = i
 			}
 		}
-		if !found {
+		if match < 0 {
 			return fmt.Errorf("unknown HCU selector %q", raw)
 		}
+		selected[match] = true
 		return nil
 	}
 	for _, s := range selectors {

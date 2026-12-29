@@ -27,3 +27,13 @@ func TestResolveSelectorsUseSamePhysicalSet(t *testing.T) {
 		t.Fatal("incorrect BDF recognition")
 	}
 }
+
+func TestRejectUUIDSpanningPhysicalCards(t *testing.T) {
+	cards := []Card{{BusID: "0000:81:00.0", UUIDs: []string{"0xabc", "0xabc"}}, {BusID: "0000:82:00.0", UUIDs: []string{"0xabc"}}}
+	if got, err := Resolve([]string{"0,0xABC"}, cards); err == nil || len(got) != 0 {
+		t.Fatalf("accepted ambiguous UUID: %v", got)
+	}
+	if got, err := Resolve([]string{"0xabc"}, cards[:1]); err != nil || len(got) != 1 {
+		t.Fatalf("rejected sibling partitions: %v %v", got, err)
+	}
+}

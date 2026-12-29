@@ -8,7 +8,6 @@ package hyhcu
 import (
 	"bufio"
 	"fmt"
-	"io/ioutil"
 	"math"
 	"os"
 	"os/exec"
@@ -50,18 +49,42 @@ func (fs *DefaultFS) GetDeviceStat(dev string, format string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+// PCIDevicePaths is shared by the physical catalog and Tracker. A driver
+// alias can expose the same physical card through multiple sysfs paths.
+func PCIDevicePaths(fs FileSystem) ([]string, error) {
+	const suffix = "/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*"
+	var paths []string
+	seen := map[string]bool{}
+	for _, driver := range []string{"pci:hy*cu", "pci:amdgpu"} {
+		matches, err := fs.Glob("/sys/module/hy*cu/drivers/" + driver + suffix)
+		if err != nil {
+			return nil, err
+		}
+		for _, path := range matches {
+			bus := strings.ToLower(filepath.Base(path))
+			if !seen[bus] {
+				paths = append(paths, path)
+				seen[bus] = true
+			}
+		}
+	}
+	return paths, nil
+}
+
 // GetHYHCUs return the list of all the HCU devices on the system.
 func GetHYHCUs() ([]DeviceInfo, error) { return GetHyHCUsWithFS(defaultFS) }
 
 func GetHyHCUsWithFS(fs FileSystem) ([]DeviceInfo, error) {
+	return enumerateHCUs(fs, GetDevIdsFromTopology(fs))
+}
 
-	renderDevIds := GetDevIdsFromTopology(fs)
+func enumerateHCUs(fs FileSystem, renderDevIds map[int]string) ([]DeviceInfo, error) {
 
 	// Map to store devices by unique_id to maintain grouping
 	uniqueIdDevices := make(map[string][]DeviceInfo)
 	var uniqueIds []string // To maintain order
 
-	pciDevs, err := fs.Glob("/sys/module/hy*cu/drivers/pci:hy*cu/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*")
+	pciDevs, err := PCIDevicePaths(fs)
 	if err != nil {
 		fmt.Printf("Failed to find hyhcu driver directories: %v", err)
 		return nil, err
@@ -70,7 +93,7 @@ func GetHyHCUsWithFS(fs FileSystem) ([]DeviceInfo, error) {
 	// Process platform devices for partitions
 	platformDevs, _ := fs.Glob("/sys/devices/platform/hyhcu_xcp_*")
 
-	// Combine aboth PCI and platform devices
+	// Combine both PCI and platform devices
 	allDevs := append(pciDevs, platformDevs...)
 
 	//Process all devices using the same logic
@@ -81,11 +104,11 @@ func GetHyHCUsWithFS(fs FileSystem) ([]DeviceInfo, error) {
 		computePartitionType, memoryPartitionType, combinedPartitionType := "", "", ""
 
 		// Read the compute partition
-		if data, err := ioutil.ReadFile(computePartitionFile); err == nil {
+		if data, err := fs.ReadFile(computePartitionFile); err == nil {
 			computePartitionType = strings.ToLower(strings.TrimSpace(string(data)))
 		}
 		// Read the memory partition
-		if data, err := ioutil.ReadFile(memoryPartitionFile); err == nil {
+		if data, err := fs.ReadFile(memoryPartitionFile); err == nil {
 			memoryPartitionType = strings.ToLower(strings.TrimSpace(string(data)))
 		}
 
@@ -230,12 +253,19 @@ func GetUniqueIdToDeviceIndexMap() (map[string][]int, error) {
 
 // GetUniqueIdToDeviceIndexMapWithFS creates a mapping from unique_id (hex format) to device indices
 func GetUniqueIdToDeviceIndexMapWithFS(fs FileSystem) (map[string][]int, error) {
-	devs, err := GetHyHCUsWithFS(fs)
-	if err != nil {
-		return nil, err
-	}
+	_, uuids, err := topologyWithFS(fs)
+	return uuids, err
+}
 
+// Topology binds each UUID to the exact enumeration used for its index.
+func Topology() ([]DeviceInfo, map[string][]int, error) { return topologyWithFS(defaultFS) }
+
+func topologyWithFS(fs FileSystem) ([]DeviceInfo, map[string][]int, error) {
 	renderDevIds := GetDevIdsFromTopology(fs)
+	devs, err := enumerateHCUs(fs, renderDevIds)
+	if err != nil {
+		return nil, nil, err
+	}
 	uniqueIdToIndex := make(map[string][]int)
 
 	// Process each device group and assign index
@@ -262,5 +292,5 @@ func GetUniqueIdToDeviceIndexMapWithFS(fs FileSystem) (map[string][]int, error) 
 		}
 	}
 
-	return uniqueIdToIndex, nil
+	return devs, uniqueIdToIndex, nil
 }

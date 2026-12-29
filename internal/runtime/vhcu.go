@@ -10,11 +10,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
+	"slices"
+	"strconv"
+	"time"
 
 	"hcu-container-toolkit/internal/admission"
 	"hcu-container-toolkit/internal/config"
 	"hcu-container-toolkit/internal/config/image"
+	"hcu-container-toolkit/internal/discover"
 	"hcu-container-toolkit/internal/info"
 	"hcu-container-toolkit/internal/logger"
 	"hcu-container-toolkit/internal/modifier"
@@ -39,19 +42,15 @@ import (
 //   - CDI mode is rejected loudly: a static, install-time-generated CDI spec
 //     cannot express a vdev index that only exists at container-create time.
 func newVHCUModifier(logger logger.Interface, cfg *config.Config, rawSpec *specs.Spec, containerId string, runtimeCommand []string, transactions ...*admission.Transaction) (oci.SpecModifier, func() error, error) {
-	env := func(key string) string {
-		if rawSpec == nil || rawSpec.Process == nil {
-			return ""
-		}
-		for _, kv := range rawSpec.Process.Env {
-			if len(kv) > len(key) && kv[:len(key)] == key && kv[len(key)] == '=' {
-				return kv[len(key)+1:]
-			}
-		}
-		return ""
+	preImage, err := image.NewDTKImageFromSpec(rawSpec, image.WithSwarmResource(cfg.SwarmResource))
+	if err != nil {
+		return nil, nil, err
 	}
-
-	req, err := vhcu.ParseRequest(env)
+	var tx *admission.Transaction
+	if len(transactions) > 0 {
+		tx = transactions[0]
+	}
+	req, err := parseVHCURequest(preImage, rawSpec.Hooks, cfg, containerId, runtimeCommand, tx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -59,13 +58,8 @@ func newVHCUModifier(logger logger.Interface, cfg *config.Config, rawSpec *specs
 		// No dynamic split requested: legacy paths stay untouched.
 		return nil, nil, nil
 	}
-	for _, kv := range rawSpec.Process.Env {
-		if strings.HasPrefix(kv, "DOCKER_RESOURCE_") {
-			parts := strings.SplitN(kv, "=", 2)
-			if len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
-				return nil, nil, fmt.Errorf("dynamic vHCU requests cannot be combined with %s", parts[0])
-			}
-		}
+	if key, value := preImage.SwarmResource(); value != "" {
+		return nil, nil, fmt.Errorf("dynamic vHCU requests cannot be combined with %s", key)
 	}
 
 	if !cfg.HCUContainerRuntimeConfig.VHCU.Enabled {
@@ -74,10 +68,6 @@ func newVHCUModifier(logger logger.Interface, cfg *config.Config, rawSpec *specs
 
 	// Mode check on the pre-mutation env snapshot (mode resolution does not
 	// depend on the VHCU env we are about to write).
-	preImage, err := image.NewDTKImageFromSpec(rawSpec)
-	if err != nil {
-		return nil, nil, err
-	}
 	mode := info.ResolveAutoMode(logger, cfg.HCUContainerRuntimeConfig.Mode, preImage)
 	if mode == "cdi" {
 		return nil, nil, fmt.Errorf("HCU_VHCU_CORES/HCU_VHCU_MEM require legacy runtime mode: CDI specs are generated at install time and cannot express dynamically created vHCU devices; set hcu-container-runtime.mode to \"legacy\" or drop the HCU_VHCU_* variables")
@@ -115,13 +105,7 @@ func newVHCUModifier(logger logger.Interface, cfg *config.Config, rawSpec *specs
 	}
 
 	cleanup := func() error {
-		if alloc.Reused || alloc.FullCard {
-			return nil
-		}
-		if len(transactions) > 0 && transactions[0].Valid() {
-			return manager.ReleaseAllocationInTransaction(transactions[0], containerId, alloc.AllocationID)
-		}
-		return manager.ReleaseAllocation(containerId, alloc.AllocationID)
+		return manager.RollbackAllocation(tx, alloc)
 	}
 
 	// Write the outcome into the raw spec so the image snapshot taken by the
@@ -137,12 +121,65 @@ func newVHCUModifier(logger logger.Interface, cfg *config.Config, rawSpec *specs
 	return m, cleanup, nil
 }
 
-func dynamicVHCUHookPath(l logger.Interface, path string) (string, error) {
+// A flushed OCI bundle contains both the request and our resolved selector.
+// Ignore that selector only for a verified replay in the original runtime.
+// A user-supplied combination without matching live records remains invalid.
+func parseVHCURequest(img image.DTK, hooks *specs.Hooks, cfg *config.Config, id string, scope []string, tx *admission.Transaction) (*vhcu.Request, error) {
+	req, conflict := vhcu.ParseRequest(img.Getenv)
+	if conflict == nil || hooks == nil || !tx.Valid() || len(scope) == 0 || img.Getenv(image.EnvVarVHCUMem) == "" {
+		return req, conflict
+	}
+	leases, err := tx.Leases()
+	if err != nil {
+		return nil, err
+	}
+	hookPath := resolveReleaseHookPath(&logger.NullLogger{}, cfg.HCUCTKConfig.Path)
+	hasHook := func(expected discover.Hook) bool {
+		return slices.ContainsFunc(hooks.Poststop, func(h specs.Hook) bool { return h.Path == expected.Path && slices.Equal(h.Args, expected.Args) })
+	}
+	for _, l := range leases {
+		if l.ContainerID != id || !slices.Equal(l.RuntimeCommand, scope) || !hasHook(discover.CreateTrackHook(hookPath, id, l.Token)) {
+			continue
+		}
+		var key string
+		switch {
+		case len(l.BusIDs) == 1 && len(l.VirtualDevices) == 0 && img.Getenv(image.EnvVarHCUVisibleDevices) == l.BusIDs[0]:
+			key = image.EnvVarHCUVisibleDevices
+		case len(l.BusIDs) == 0 && len(l.VirtualDevices) == 1 && img.Getenv(image.EnvVarVHCUVisibleDevices) == strconv.Itoa(l.VirtualDevices[0].Index):
+			st, err := vhcu.NewStateStore(cfg.HCUContainerRuntimeConfig.VHCU.StateDir, "", time.Second).Load(id)
+			if err != nil {
+				return nil, err
+			}
+			v := l.VirtualDevices[0]
+			if st == nil || st.Phase != vhcu.PhaseActive || st.AllocationID == "" ||
+				st.VdevIndex != v.Index || st.PciBusID != v.BusID || st.Identity != v.Identity ||
+				!slices.Equal(st.RuntimeCommand, scope) || !hasHook(discover.CreateVHCUReleaseHook(hookPath, id, st.AllocationID)) {
+				return nil, conflict
+			}
+			key = image.EnvVarVHCUVisibleDevices
+		default:
+			return nil, conflict
+		}
+		return vhcu.ParseRequest(func(k string) string {
+			if k == key {
+				return ""
+			}
+			return img.Getenv(k)
+		})
+	}
+	return nil, conflict
+}
+
+func resolveReleaseHookPath(l logger.Interface, path string) string {
 	// hcu-cdi-hook only provides CDI hooks; vhcu release belongs to hcu-ctk.
 	if filepath.Base(path) != "hcu-ctk" {
 		path = "hcu-ctk"
 	}
-	path = config.ResolveHCUCDIHookPath(l, path)
+	return config.ResolveHCUCDIHookPath(l, path)
+}
+
+func dynamicVHCUHookPath(l logger.Interface, path string) (string, error) {
+	path = resolveReleaseHookPath(l, path)
 	info, err := os.Stat(path)
 	if err != nil {
 		return "", fmt.Errorf("dynamic vHCU requires an executable hcu-ctk release hook at %s: %w", path, err)

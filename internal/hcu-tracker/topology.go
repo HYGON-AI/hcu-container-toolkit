@@ -16,7 +16,7 @@ import (
 )
 
 func reconcileCurrentTopology(data hcu_tracker_data_t) (hcu_tracker_data_t, error) {
-	infos, err := hyhcu.GetHYHCUs()
+	infos, uuids, err := hyhcu.Topology()
 	if err != nil {
 		return data, err
 	}
@@ -32,10 +32,6 @@ func reconcileCurrentTopology(data hcu_tracker_data_t) (hcu_tracker_data_t, erro
 	}
 	if len(data.Buses) == 0 && reflect.DeepEqual(data.HCUsInfo, current) {
 		data.Buses = buses
-	}
-	uuids, err := hyhcu.GetUniqueIdToDeviceIndexMap()
-	if err != nil {
-		return data, err
 	}
 	return reconcileTopology(data, current, buses, uuids)
 }

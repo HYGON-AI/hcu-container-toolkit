@@ -11,10 +11,17 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"hcu-container-toolkit/internal/admission"
 	"hcu-container-toolkit/internal/config"
+	"hcu-container-toolkit/internal/config/image"
+	"hcu-container-toolkit/internal/discover"
+	"hcu-container-toolkit/internal/edits"
 	"hcu-container-toolkit/internal/logger"
+	"hcu-container-toolkit/internal/modifier"
 	"hcu-container-toolkit/internal/oci"
+	"hcu-container-toolkit/internal/vhcu"
 
 	"github.com/opencontainers/runtime-spec/specs-go"
 )
@@ -113,5 +120,120 @@ func TestDynamicReleaseHookRequiresExecutableCTK(t *testing.T) {
 	resolved, err = dynamicVHCUHookPath(&logger.NullLogger{}, "/usr/bin/hcu-cdi-hook")
 	if err != nil || resolved != path {
 		t.Fatalf("CDI executable incorrectly used for vhcu release: %s %v", resolved, err)
+	}
+}
+
+func TestDynamicBundleReplayRequiresOriginalLease(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		t.Run(map[bool]string{false: "virtual", true: "whole"}[full], func(t *testing.T) {
+			cfg, err := config.GetDefault()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.HCUContainerRuntimeConfig.VHCU.StateDir = t.TempDir()
+			const path = "/usr/bin/hcu-ctk"
+			cfg.HCUCTKConfig.Path = path
+			const bus = "0000:81:00.0"
+			scope := []string{"/runc", "--root", "/scope", "list", "--format", "json"}
+			store := &admission.Store{Dir: t.TempDir(), Timeout: time.Second}
+			err = store.WithLock(func(tx *admission.Transaction) error {
+				var buses []string
+				var virtual []admission.VirtualDevice
+				if full {
+					buses = []string{bus}
+				} else {
+					virtual = []admission.VirtualDevice{{Index: 3, BusID: bus, Identity: "original"}}
+					states := vhcu.NewStateStore(cfg.HCUContainerRuntimeConfig.VHCU.StateDir, "", time.Second)
+					if err := states.Save(&vhcu.State{ContainerID: "owner", RuntimeCommand: scope, Phase: vhcu.PhaseActive, VdevIndex: 3, PciBusID: bus, Identity: "original", AllocationID: "allocation"}); err != nil {
+						return err
+					}
+				}
+				lease, _, err := tx.AcquireDevices("owner", scope, buses, virtual)
+				if err != nil {
+					return err
+				}
+				log := &logger.NullLogger{}
+				vm, err := modifier.NewVHCUModifier(log, &vhcu.Allocation{ContainerID: "owner", AllocationID: "allocation", VdevIndex: 3, FullCard: full, PciBusID: bus}, path)
+				if err != nil {
+					return err
+				}
+				hook := discover.CreateTrackHook(path, "owner", lease.Token)
+				track, err := edits.NewSpecEdits(log, &hook)
+				if err != nil {
+					return err
+				}
+				bundle := filepath.Join(t.TempDir(), "config.json")
+				if err := os.WriteFile(bundle, []byte(`{"process":{"env":["HCU_VHCU_MEM=8192","HCU_VHCU_CORES=100"]}}`), 0600); err != nil {
+					return err
+				}
+				spec := oci.NewFileSpec(bundle)
+				for range 2 {
+					if _, err := spec.Load(); err != nil {
+						return err
+					}
+					if err := spec.Modify(modifier.List{vm, track}); err != nil {
+						return err
+					}
+					if err := spec.Flush(); err != nil {
+						return err
+					}
+				}
+				raw, err := spec.Load()
+				if err != nil {
+					return err
+				}
+				if got := len(raw.Hooks.Poststop); got != 1+len(virtual) {
+					t.Fatalf("duplicated cleanup hooks: %+v", raw.Hooks.Poststop)
+				}
+				img, err := image.NewDTKImageFromSpec(raw)
+				if err != nil {
+					return err
+				}
+				req, err := parseVHCURequest(img, raw.Hooks, cfg, "owner", scope, tx)
+				if err != nil || req == nil || req.MemMiB != 8192 || req.Cores != 100 {
+					t.Fatalf("bundle replay failed: %+v %v", req, err)
+				}
+				if _, err := parseVHCURequest(img, raw.Hooks, cfg, "owner", []string{"/other"}, tx); err == nil {
+					t.Fatal("wrong scope accepted")
+				}
+				if _, err := parseVHCURequest(img, nil, cfg, "owner", scope, tx); err == nil {
+					t.Fatal("missing hook accepted")
+				}
+				for _, h := range raw.Hooks.Poststop {
+					saved := h.Args[4]
+					h.Args[4] = "stale"
+					if _, err := parseVHCURequest(img, raw.Hooks, cfg, "owner", scope, tx); err == nil {
+						t.Fatal("stale hook accepted")
+					}
+					h.Args[4] = saved
+				}
+				if err := tx.Release("owner", lease.Token); err != nil {
+					return err
+				}
+				if _, err := parseVHCURequest(img, raw.Hooks, cfg, "owner", scope, tx); err == nil {
+					t.Fatal("expired lease accepted")
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestSwarmConflictOnlyForConfiguredResource(t *testing.T) {
+	cfg, err := config.GetDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.SwarmResource = "DOCKER_RESOURCE_CUSTOM"
+	cfg.HCUContainerRuntimeConfig.VHCU.Enabled = false
+	for key, want := range map[string]string{"DOCKER_RESOURCE_CUSTOM": "cannot be combined", "DOCKER_RESOURCE_LICENSE": "disabled in config"} {
+		spec := &specs.Spec{Process: &specs.Process{Env: []string{"HCU_VHCU_MEM=1024", key + "=1"}}}
+		_, _, err := newVHCUModifier(&logger.NullLogger{}, cfg, spec, "owner", nil)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("resource %s: got %v", key, err)
+		}
 	}
 }

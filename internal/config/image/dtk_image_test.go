@@ -45,3 +45,25 @@ func TestCanonicalViewDoesNotReintroduceResources(t *testing.T) {
 		t.Fatal("mutated source image")
 	}
 }
+
+func TestOnlyConfiguredSwarmResourceSelectsDevices(t *testing.T) {
+	env := []string{"DOCKER_RESOURCE_LICENSE=1", "DOCKER_RESOURCE_CUSTOM=2"}
+	img, err := New(WithEnv(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := img.VisibleDevicesFromEnvVar(); len(got) != 0 {
+		t.Fatalf("unrelated Docker resource selects devices: %v", got)
+	}
+	img, err = New(WithEnv(append(env, "DOCKER_RESOURCE_HCU=3")), WithSwarmResource("DOCKER_RESOURCE_CUSTOM"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := img.VisibleDevicesFromEnvVar(); !reflect.DeepEqual(got, []string{"2"}) {
+		t.Fatal(got)
+	}
+	canonical := img.WithWholeDevices([]string{"0000:81:00.0"}, "token")
+	if canonical.Getenv("DOCKER_RESOURCE_LICENSE") != "1" || !reflect.DeepEqual(canonical.VisibleDevicesFromEnvVar(), []string{"0000:81:00.0"}) {
+		t.Fatal("canonical view lost unrelated resource or reintroduced selectors")
+	}
+}

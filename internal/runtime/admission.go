@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -64,12 +63,9 @@ func prepareAdmission(cfg *config.Config, img image.DTK, tx *admission.Transacti
 	if err := checkAdmissionInventory(img.ContainerId, scope, whole, virtual, backend, physical, states, leases, occupied); err != nil {
 		return img, nil, err
 	}
-	var buses, ids []string
+	var buses []string
 	for _, c := range whole {
 		buses = append(buses, c.BusID)
-		for _, idx := range c.TrackerIDs {
-			ids = append(ids, strconv.Itoa(idx))
-		}
 	}
 
 	if _, err := dynamicVHCUHookPath(&logger.NullLogger{}, cfg.HCUCTKConfig.Path); err != nil {
@@ -83,20 +79,15 @@ func prepareAdmission(cfg *config.Config, img image.DTK, tx *admission.Transacti
 	for _, v := range virtual {
 		access = append(access, admission.VirtualDevice{Index: v.Index, BusID: v.BusID, Identity: v.Identity})
 	}
-	token, cleanup, err := reserveDeviceAccess(admission.Default(), tx, tracker, img.ContainerId, scope, buses, ids, access)
+	token, cleanup, err := reserveDeviceAccess(admission.Default(), tx, tracker, img.ContainerId, scope, buses, access)
 	if err != nil {
 		return img, nil, err
 	}
 	return img.WithVirtualDevices(virtual).WithWholeDevices(buses, token), cleanup, nil
 }
 
-// reserveWholeCards commits both ledgers and binds rollback to this attempt's
-// token. Keeping this independent of hardware inspection also lets tests drive
-// construction failures and cleanup after the admission transaction has ended.
-func reserveWholeCards(store *admission.Store, tx *admission.Transaction, tracker hcuTracker.Interface, id string, scope, buses, ids []string) (string, func() error, error) {
-	return reserveDeviceAccess(store, tx, tracker, id, scope, buses, ids, nil)
-}
-func reserveDeviceAccess(store *admission.Store, tx *admission.Transaction, tracker hcuTracker.Interface, id string, scope, buses, ids []string, virtual []admission.VirtualDevice) (string, func() error, error) {
+// Use the same physical BDFs for access leases, policy and mounting.
+func reserveDeviceAccess(store *admission.Store, tx *admission.Transaction, tracker hcuTracker.Interface, id string, scope, buses []string, virtual []admission.VirtualDevice) (string, func() error, error) {
 	if !tx.BelongsTo(store) {
 		return "", nil, fmt.Errorf("whole-card reservation requires its admission transaction")
 	}
@@ -110,7 +101,17 @@ func reserveDeviceAccess(store *admission.Store, tx *admission.Transaction, trac
 			return nil
 		}
 		release := func(active *admission.Transaction) error {
-			if len(ids) > 0 {
+			// Another create may have taken over after modifier construction.
+			leases, err := active.Leases()
+			if err != nil {
+				return err
+			}
+			if !slices.ContainsFunc(leases, func(l admission.Lease) bool {
+				return l.Token == lease.Token && l.ContainerID == id && l.Generation == lease.Generation
+			}) {
+				return nil
+			}
+			if len(buses) > 0 {
 				if err := tracker.ReleaseReservation(id, lease.Token); err != nil {
 					return err
 				}
@@ -122,8 +123,8 @@ func reserveDeviceAccess(store *admission.Store, tx *admission.Transaction, trac
 		}
 		return store.WithLock(release)
 	}
-	if len(ids) > 0 {
-		if _, err := tracker.ReserveHCUsWithToken(strings.Join(ids, ","), id, lease.Token); err != nil {
+	if len(buses) > 0 {
+		if _, err := tracker.ReserveHCUsWithToken(strings.Join(buses, ","), id, lease.Token); err != nil {
 			return "", nil, errors.Join(err, cleanup())
 		}
 	}

@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"hcu-container-toolkit/internal/admission"
 )
 
 // ResolveOptions selects one recovery action. Confirm is the token returned by
@@ -54,7 +56,7 @@ func (m *Manager) resolve(id string, opts ResolveOptions, probe ContainerProbe, 
 		return nil, fmt.Errorf("recovery requires an admission store")
 	}
 	var result *Resolution
-	err := m.withLock(func() error {
+	err := m.withLock(func(_ *admission.Transaction) error {
 		st, err := m.states.Load(id)
 		if err != nil {
 			return err

@@ -50,6 +50,10 @@ func performAction(c *cli.Context, logger logger.Interface) error {
 	}
 
 	vhcuCfg := cfg.HCUContainerRuntimeConfig.VHCU
+	mode := cfg.HCUContainerRuntimeConfig.Mode
+	if vhcuCfg.Enabled && mode != "auto" && mode != "legacy" {
+		return cli.Exit(fmt.Sprintf("dynamic vHCU requires legacy runtime mode; configured mode is %q", mode), 1)
+	}
 	caps := vhcu.Detect(vhcuCfg.HysmiPath)
 
 	fmt.Fprintf(c.App.Writer, "Dynamic vHCU split enabled in config : %v\n", vhcuCfg.Enabled)
