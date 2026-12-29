@@ -107,17 +107,22 @@ func (e *edits) Modify(spec *ociSpecs.Spec) error {
 	for _, device := range e.DeviceNodes {
 		e.logger.Infof("Injecting %v", device.Path)
 	}
+
+	filtered := *e.ContainerEdits.ContainerEdits
+	filtered.Hooks = e.hooksToInject(spec)
 	e.logger.Infof("Hooks:")
-	for _, hook := range e.Hooks {
+	for _, hook := range filtered.Hooks {
 		e.logger.Infof("Injecting %v %v", hook.Path, hook.Args)
 	}
+	return (&cdi.ContainerEdits{ContainerEdits: &filtered}).Apply(spec)
+}
 
-	// Reapplying a modified OCI bundle must not append the same hooks again.
+// Reapplying a modified OCI bundle must not append the same hooks again.
+func (e *edits) hooksToInject(spec *ociSpecs.Spec) []*specs.Hook {
 	if spec == nil || spec.Hooks == nil || len(e.Hooks) == 0 {
-		return e.Apply(spec)
+		return e.Hooks
 	}
-	filtered := *e.ContainerEdits.ContainerEdits
-	filtered.Hooks = slices.DeleteFunc(slices.Clone(e.Hooks), func(h *specs.Hook) bool {
+	return slices.DeleteFunc(slices.Clone(e.Hooks), func(h *specs.Hook) bool {
 		var existing []ociSpecs.Hook
 		switch h.HookName {
 		case cdi.PoststopHook:
@@ -129,5 +134,4 @@ func (e *edits) Modify(spec *ociSpecs.Spec) error {
 			return old.Path == h.Path && slices.Equal(old.Args, h.Args) && slices.Equal(old.Env, h.Env) && old.Timeout == nil && h.Timeout == nil
 		})
 	})
-	return (&cdi.ContainerEdits{ContainerEdits: &filtered}).Apply(spec)
 }
