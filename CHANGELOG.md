@@ -1,5 +1,22 @@
 # HCU Container Toolkit Changelog
 
+## v1.4.1 - 2026-12-29
+
+### Added
+- 新增`hcu-ctk hcu-tracker gc`命令，回收已删除容器残留的整卡和虚拟卡访问预约
+- 新增`hcu-ctk vhcu resolve`命令，可在预览并确认后清理异常归属记录或恢复原虚拟卡的回收流程
+
+### Fixed
+- 修复设备枚举顺序不一致时，整卡预约与实际挂载的物理卡可能不一致的问题
+- 修复并发创建、容器创建重试及虚拟卡回收时可能误释放或遗留预约的问题
+- 修复`hcu-ctk vhcu check`在 CDI 模式下可能误报支持动态切分的问题
+
+### Changed
+- legacy 模式下，同一物理卡的整卡使用与虚拟卡使用互斥，禁用 HCU Tracker 后仍生效
+- legacy 模式下，挂载整卡或静态虚拟卡前检查虚拟卡状态
+- 动态切分的虚拟卡仅允许归属容器访问，管理员预切分的虚拟卡仍可共享
+- `hcu-ctk hcu-tracker status`和`hcu-ctk vhcu status`统一展示整卡策略、访问预约、虚拟卡归属及整卡请求被拒绝的原因
+
 ## v1.4.0 - 2026-11-19
 
 ### Added
